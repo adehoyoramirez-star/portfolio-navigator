@@ -4138,7 +4138,7 @@ soxRsiWeekly,
 
       {engineResult && (
         <div style={styles.card}>
-          <h2>📊 Resultados del Motor Olympus V3 — Nivel 2</h2>
+          <h2>📊 Resultados del Motor Olympus V3 — {(() => { const lvl = engineResult.killSwitchLevel ?? 0; const color = lvl === 0 ? "#10b981" : lvl >= 4 ? "#ef4444" : "#f59e0b"; const suffix = lvl === 0 ? "inactivo" : lvl >= 4 ? "bloqueo de compras" : "exposición reducida"; return <span title={engineResult.killSwitchName || "Kill Switch por drawdown"} style={{ color, fontWeight: 700 }}>Kill Switch L{lvl} · {suffix}</span>; })()}</h2>
           <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: "1rem" }}>
             <div>
               <p><strong>Régimen motor:</strong> <span style={{ color: engineResult.regime === "CRISIS" || engineResult.regime === "ALL_CASH" ? "#ef4444" : engineResult.regime === "CONTRACTION" ? "#f59e0b" : "#10b981" }}>{engineResult.regime}</span></p>
