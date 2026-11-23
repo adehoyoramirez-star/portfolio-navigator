@@ -44,6 +44,8 @@ const UNDERPERFORM_THRESHOLD = 0.05; // 5% underperformance → alerta
 const ROLLING_WINDOW_DAYS = 63;     // ~3 meses de trading
 const MIN_DATA_POINTS = 63;         // mínimo de snapshots para CAGR anualizado fiable
 
+import { safeSetItem } from "@/core/persistence/storageHygiene";
+
 const STORAGE_KEY_SNAPSHOTS = "olympus_benchmark_snapshots";
 const STORAGE_KEY_RETURNS = "olympus_benchmark_returns";
 const MAX_SNAPSHOTS = 500;
@@ -122,7 +124,8 @@ function loadSnapshots(): BenchmarkSnapshot[] {
 function saveSnapshots(snapshots: BenchmarkSnapshot[]): void {
   try {
     const trimmed = snapshots.slice(-MAX_SNAPSHOTS);
-    localStorage.setItem(STORAGE_KEY_SNAPSHOTS, JSON.stringify(trimmed));
+    // FIX-QUOTA-01: libera históricos recortables y reintenta si la cuota está llena.
+    safeSetItem(STORAGE_KEY_SNAPSHOTS, JSON.stringify(trimmed));
   } catch {
     console.warn('[Benchmark] localStorage lleno — no se pudieron guardar snapshots');
   }
@@ -141,7 +144,7 @@ function loadReturnRecords(): BenchmarkReturnRecord[] {
 function saveReturnRecords(records: BenchmarkReturnRecord[]): void {
   try {
     const trimmed = records.slice(-MAX_SNAPSHOTS);
-    localStorage.setItem(STORAGE_KEY_RETURNS, JSON.stringify(trimmed));
+    safeSetItem(STORAGE_KEY_RETURNS, JSON.stringify(trimmed));
   } catch {
     console.warn('[Benchmark] localStorage lleno — no se pudieron guardar retornos');
   }

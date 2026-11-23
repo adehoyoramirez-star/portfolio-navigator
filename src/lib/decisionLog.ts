@@ -35,6 +35,8 @@ const DECISION_LOG_FUNCTION_URL =
   "https://yrirandgftnuvdzatwgc.supabase.co/functions/v1/decision-log";
 
 /** Clave canónica del registro (antes estaba duplicada a mano en este archivo). */
+import { safeSetItem } from "@/core/persistence/storageHygiene";
+
 const CANONICAL_KEY = STORAGE_KEYS.DECISION_LOG;
 /** Clave heredada que usaban versiones anteriores del registro. */
 const LEGACY_KEY = "olympus_decision_log";
@@ -74,6 +76,47 @@ export interface LocalDecisionRow {
 /** Tope de filas locales: la cola pendiente NUNCA se recorta. */
 const MAX_LOCAL_RECORDS = 500;
 
+/**
+ * FIX-QUOTA-02 (22-Nov-2026): tope por TAMAÑO de la cola local.
+ *
+ * El tope anterior era de FILAS (500) y cada fila guarda el registro canónico
+ * completo — allocations_after, risk_chain, breadth, record — a ~17 k chars.
+ * Techo teórico: ~8,5 M chars, muy por encima de la cuota del navegador. Caso
+ * real medido: 3.400.813 chars con ~200 filas = 89% de todo el localStorage,
+ * lo que hacía fallar TODAS las demás escrituras (macro, HWM, precios manuales).
+ *
+ * Regla nueva: se conservan SIEMPRE las filas pendientes de sincronizar; de las
+ * ya sincronizadas solo se retiene la copia local mientras quepan en el
+ * presupuesto (su copia canónica e inmutable ya vive en Supabase).
+ */
+export const MAX_LOCAL_CHARS = 1_200_000;
+
+/**
+ * Ajusta la cola local al presupuesto de caracteres, conservando el orden
+ * newest-first y TODAS las filas pendientes.
+ */
+export function fitLocalRows(
+  rows: LocalDecisionRow[],
+  maxChars: number = MAX_LOCAL_CHARS,
+): LocalDecisionRow[] {
+  const keep = new Set<LocalDecisionRow>();
+  let used = 0;
+  // Las pendientes entran siempre, sin excepción.
+  for (const row of rows) {
+    if (row.sync === "synced") continue;
+    keep.add(row);
+    used += JSON.stringify(row).length + 1;
+  }
+  for (const row of rows) {
+    if (row.sync !== "synced") continue;
+    const size = JSON.stringify(row).length + 1;
+    if (used + size > maxChars) break;
+    used += size;
+    keep.add(row);
+  }
+  return rows.filter((r) => keep.has(r));
+}
+
 // ── Persistencia local robusta (nunca lanza) ──────────────────────────────
 /** Lee el histórico local tolerando datos corruptos y la clave heredada. */
 export function readLocalDecisionRows(): LocalDecisionRow[] {
@@ -104,7 +147,11 @@ export function readLocalDecisionRows(): LocalDecisionRow[] {
 
 function writeRows(rows: LocalDecisionRow[]): void {
   try {
-    localStorage.setItem(CANONICAL_KEY, JSON.stringify(rows));
+    // FIX-QUOTA-01: la cola local es el único respaldo antes de sincronizar con
+    // Supabase. Si la cuota está llena se libera espacio y se reintenta.
+    if (!safeSetItem(CANONICAL_KEY, JSON.stringify(rows))) {
+      console.warn("[DecisionLog] localStorage lleno — no se pudo conservar la cola local");
+    }
   } catch {
     console.warn("[DecisionLog] localStorage lleno — no se pudo conservar la cola local");
   }
@@ -182,9 +229,9 @@ export async function flushPendingDecisions(): Promise<{ attempted: number; sync
     else break; // sin red: no tiene sentido martillear el resto de la cola
   }
   if (syncedHashes.size > 0) {
-    writeRows(trimLocalRows(rows.map(r =>
+    writeRows(fitLocalRows(trimLocalRows(rows.map(r =>
       syncedHashes.has(r.record_hash) ? { ...r, sync: "synced" as DecisionLogStatus } : r,
-    )));
+    ))));
   }
   return { attempted: pending.length, synced: syncedHashes.size };
 }
@@ -228,7 +275,8 @@ export async function logEngineDecision(input: DecisionLogInput): Promise<Decisi
     };
 
     // Persistir ANTES de enviar: si la red falla, el registro ya existe.
-    writeRows(trimLocalRows([row, ...readLocalDecisionRows()]));
+    // FIX-QUOTA-02: tope por tamaño, no solo por número de filas.
+    writeRows(fitLocalRows(trimLocalRows([row, ...readLocalDecisionRows()])));
 
     const { synced } = await flushPendingDecisions();
 

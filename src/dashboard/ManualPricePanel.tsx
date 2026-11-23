@@ -16,12 +16,25 @@ interface ManualPricePanelProps {
 const ManualPricePanel: React.FC<ManualPricePanelProps> = ({ onSaved, currentPrices }) => {
   const [entries, setEntries] = useState<Record<string, ManualPriceEntry>>(() => loadManualPrices());
   const [msg, setMsg] = useState<string | null>(null);
+  const [asOfByTicker, setAsOfByTicker] = useState<Record<string, string>>(() => Object.fromEntries(
+    Object.values(loadManualPrices()).filter(entry => entry.asOf)
+      .map(entry => [entry.ticker, entry.asOf!.slice(0, 16)]),
+  ));
+  const [confirmedByTicker, setConfirmedByTicker] = useState<Record<string, boolean>>(() => Object.fromEntries(
+    Object.values(loadManualPrices()).map(entry => [entry.ticker, entry.freshnessConfirmed === true]),
+  ));
 
   const handleSet = (ticker: string, price: number) => {
-    if (price > 0) {
-      saveManualPrice(ticker, price, "manual override");
+    const asOf = asOfByTicker[ticker];
+    const confirmed = confirmedByTicker[ticker] === true;
+    if (price > 0 && asOf && Number.isFinite(Date.parse(asOf)) && confirmed) {
+      saveManualPrice(ticker, price, "manual override", {
+        asOf: new Date(asOf).toISOString(), freshnessConfirmed: true,
+      });
       setEntries(loadManualPrices());
-      setMsg(`Precio manual ${ticker} = ${price.toFixed(2)} € — guardado`);
+      setMsg(`Precio manual ${ticker} guardado.`);
+    } else {
+      setMsg(`Indica fecha y confirma la vigencia del precio para ${ticker}.`);
     }
     if (onSaved) onSaved();
     setTimeout(() => setMsg(null), 3000);
@@ -58,6 +71,8 @@ const ManualPricePanel: React.FC<ManualPricePanelProps> = ({ onSaved, currentPri
         {ASSET_REGISTRY.map((a) => {
           const override = entries[a.ticker];
           const fallback = override?.price ?? currentPrices?.[a.ticker];
+          const quoteAsOf = asOfByTicker[a.ticker] ?? "";
+          const quoteConfirmed = confirmedByTicker[a.ticker] === true;
           return (
             <div key={a.ticker} style={{ display: "flex", alignItems: "center", gap: "10px", flexWrap: "wrap" }}>
               <span style={lbl}>{a.ticker} <span style={{ fontSize: "0.62rem", color: "#64748b" }}>({a.name})</span></span>
@@ -75,10 +90,23 @@ const ManualPricePanel: React.FC<ManualPricePanelProps> = ({ onSaved, currentPri
                 }}
                 style={inp}
               />
+              <label style={{ ...lbl, minWidth: "auto" }}>Fecha del precio</label>
+              <input
+                type="datetime-local"
+                value={quoteAsOf}
+                onChange={e => setAsOfByTicker(prev => ({ ...prev, [a.ticker]: e.target.value }))}
+                style={{ ...inp, width: "190px" }}
+                aria-label={`Fecha del precio ${a.ticker}`}
+              />
+              <label style={{ color: "#cbd5e1", fontSize: "0.68rem" }}>
+                <input type="checkbox" checked={quoteConfirmed}
+                  onChange={e => setConfirmedByTicker(prev => ({ ...prev, [a.ticker]: e.target.checked }))} />
+                Precio vigente
+              </label>
               <button
                 onClick={(e) => {
-                  const input = (e.target as HTMLButtonElement).previousElementSibling as HTMLInputElement;
-                  const v = Number(input.value);
+                  const input = (e.currentTarget.parentElement?.querySelector('input[type="number"]') as HTMLInputElement | null);
+                  const v = Number(input?.value);
                   if (v > 0) handleSet(a.ticker, v);
                 }}
                 style={{ background: "#2563eb", color: "white", border: "none", borderRadius: "4px", padding: "3px 10px", cursor: "pointer", fontSize: "0.72rem", fontWeight: 600 }}
@@ -101,7 +129,7 @@ const ManualPricePanel: React.FC<ManualPricePanelProps> = ({ onSaved, currentPri
         })}
       </div>
       <div style={{ marginTop: "8px", fontSize: "0.62rem", color: "#4b5563" }}>
-        El precio manual tiene prioridad sobre Yahoo en el motor. Vacío = usar Yahoo. Enter o «Fijar» para guardar.
+        El precio manual tiene prioridad en el motor. Para autorización pretrade también se exige fecha del precio y confirmación explícita de vigencia. Sin override puede usarse otra fuente trazable.
       </div>
     </div>
   );

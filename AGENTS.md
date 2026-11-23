@@ -155,9 +155,28 @@ la referencia canónica. Cualquier propuesta de nueva señal debe consultarse aq
 **Variables rechazadas:**
 | Variable | Propuesta rechazada | Motivo |
 |---|---|---|
+| `vix` + `creditSpread` (simultáneos) | Banda `SYSTEMIC_STRESS` de `tailRisk` (VIX > 35 y spread > 3.5 → overlay 0.45) — **eliminada Nov-2026** (FIX-DEDUP-SYSTEMIC) | Umbrales idénticos a `CEWS_CONFIG.THRESHOLDS` (`vixCluster.danger` 35 / `creditSpread.danger` 3.5) y al override de régimen (credit > 3.5% → CONTRACTION). Misma variable, mismo umbral, misma dirección y mismo mecanismo gradual → doble conteo puro. Caso real 22-Nov-2026: VIX 35,9 + spread 3,52% recortaba ×0.45 encima de ×0.706 de régimen y ×0.40 de bear-veto. Se conservan `DISFUNCTIONAL` (40 / 5.0) y `ELEVATED` (VIX 30 + stressScore 7) porque no se solapan. |
 | `dxyTrend` | Gate 3 Absolute Trend | Doble conteo con globalStress (mismos umbrales, mismo efecto). |
 | `yieldSpread` | cycleTopDetector | Ya en crisis.ts + CEWS. Mismo dato, misma dirección. |
 | `vix` (tendencia) | «VIX Normalizándose» en `detectBottomConfluence` (ataque de cartera) — **eliminada Nov-2026** (FIX-VIX-LAYER) | VIX ya puntúa en `globalStress`, `crisis.ts` y `CEWS volClustering`: la señal del ataque era la CUARTA capa. Tampoco pasaba el criterio 2 (su guard `CLEAR` = <2 lecturas >22 en 12 solapa con el `>18` de globalStress), y su efecto ya lo cubre «CEWS Recuperándose» (nivel agregado). Junto a «Régimen Mejorando» era lo que inflaba la confluencia a 4/8 sin transición macro verificada. Con ella fuera, el pool macro son 2 señales y el ataque a cartera completa exige ambas. |
+
+### DEFENSIVE_STACK_CONFIG — suelo de las capas lentas (Nov-2026)
+
+**Caso:** el 22-Nov-2026 el motor, con VIX 35,9 / spread 3,52% / bear-veto 6/6, apiló
+`volTarget 0.63 × régimen 0.706 × breadth 0.40 × Kill Switch 0.50` = **8% de exposición**
+y emitió una orden de vender €12.542 (72% de la cartera) con Fear & Greed 11, RSI S&P 24,5,
+probabilidad de crisis 17,2% y p(expansión) 73%. Una liquidación en el mínimo.
+
+**Principio:** las capas lentas (vol target, penalización de régimen, gates de
+tendencia/breadth) observan el MISMO factor latente —estrés de mercado— y no son
+independientes. Multiplicarlas no protege cuatro veces: amplifica un shock hasta
+convertirlo en liquidación forzada.
+
+**Regla:** `DEFENSIVE_STACK_CONFIG.SLOW_FLOOR` fija el mínimo que puede imponer la pila
+lenta (EXPANSION 0.60 · CONTRACTION 0.25 · CRISIS 0.10). Las capas **rápidas**
+(Kill Switch por drawdown real, crisis sistémica disfuncional, correlation panic) se
+aplican DESPUÉS y **no tienen suelo**: un stop-loss nunca se suaviza por una regla de escala.
+`coreMode` fija el suelo a 0, así que el perfil CORE preregistrado queda bit-idéntico.
 
 ### CB Liquidity vs M2 — precedente de la regla institucional (Jul-2026)
 

@@ -18,6 +18,7 @@
 
 import React, { useState, useEffect, useRef } from "react";
 import { getLiveMonitor, type LiveMonitorState } from "@/core/monitor/liveMonitor";
+import { computeRealDrawdown } from "@/core/risk/drawdown";
 
 export interface MonitorPanelProps {
   totalPortfolioValue: number;
@@ -25,6 +26,10 @@ export interface MonitorPanelProps {
   prices?: Record<string, number>;
   /** Cartera real (para que el monitor no use posiciones por defecto obsoletas). */
   positions?: { ticker: string; shares: number; avgPrice: number; price: number }[];
+  /** Liquidez defensiva: entra en el NAV y en el drawdown, igual que en el dashboard. */
+  defensiveLiquidity?: number;
+  /** Capital neto aportado. Con esto se calcula la pérdida REAL, sin HWM. */
+  netContributions?: number | null;
   onManualRefresh?: () => void;
   loading?: boolean;
   compact?: boolean;
@@ -68,6 +73,8 @@ export default function RealTimeMonitorPanel({
   loading,
   compact,
   positions: portfolioPositions,
+  defensiveLiquidity,
+  netContributions,
 }: MonitorPanelProps) {
   const [monitorState, setMonitorState] = useState<LiveMonitorState | null>(null);
   const [expanded, setExpanded] = useState(false);
@@ -84,10 +91,12 @@ export default function RealTimeMonitorPanel({
     return () => unsub();
   }, []);
 
-  const positionsSignature = (portfolioPositions ?? []).map(p => `${p.ticker}:${p.shares}:${p.avgPrice}`).join("|") + `|${availableCash}`;
+  const positionsSignature = (portfolioPositions ?? []).map(p => `${p.ticker}:${p.shares}:${p.avgPrice}`).join("|") + `|${availableCash}|${defensiveLiquidity ?? 0}`;
   useEffect(() => {
     if (portfolioPositions && portfolioPositions.length > 0) {
-      getLiveMonitor().syncPortfolio({ positions: portfolioPositions, cash: availableCash });
+      // FIX-DD-SINGLE-SOURCE: el monitor calcula el drawdown con el mismo NAV
+      // (posiciones + caja + liquidez defensiva) y el mismo HWM que el dashboard.
+      getLiveMonitor().syncPortfolio({ positions: portfolioPositions, cash: availableCash, defensiveLiquidity });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [positionsSignature]);
@@ -109,6 +118,9 @@ export default function RealTimeMonitorPanel({
   const positions = monitorState?.positions ?? [];
   const totalEquity = monitorState?.totalEquity ?? totalPortfolioValue;
   const drawdown = monitorState?.drawdown;
+  // FIX-DD-REAL (Nov-2026): métrica independiente del HWM. No usa pico ni
+  // historial de flujos: patrimonio contra capital aportado.
+  const realDd = computeRealDrawdown({ currentTotal: totalEquity, netContributions });
   const rolling = monitorState?.rolling;
   const dcaOpps = monitorState?.dcaOpportunities ?? [];
   const alerts = monitorState?.alerts ?? [];
@@ -226,7 +238,14 @@ export default function RealTimeMonitorPanel({
               { label: "Equity", value: fmtEUR(totalEquity), color: "#e2e8f0" },
               { label: "Cash", value: fmtEUR(monitorState?.cashBalance ?? availableCash), color: "#e2e8f0" },
               {
-                label: "Drawdown",
+                label: "Pérdida real",
+                value: realDd.available ? fmtPct(realDd.pct) : "\u2014",
+                color: !realDd.available ? "#475569"
+                  : realDd.pct < -0.10 ? "#ef4444"
+                  : realDd.pct < 0 ? "#f59e0b" : "#10b981",
+              },
+              {
+                label: "DD vs pico",
                 value: drawdown ? fmtPct(drawdown.currentDrawdown) : "\u2014",
                 color: (drawdown?.currentDrawdown ?? 0) > 0.15 ? "#ef4444"
                   : (drawdown?.currentDrawdown ?? 0) > 0.08 ? "#f59e0b" : "#94a3b8",
@@ -264,6 +283,11 @@ export default function RealTimeMonitorPanel({
                 </span>
               </div>
             ))}
+          </div>
+
+          <div style={{ fontSize: "0.6rem", color: "#475569", marginBottom: 8, lineHeight: 1.5 }}>
+            Pérdida real = (patrimonio {"\u2212"} capital aportado) / capital aportado. No usa pico ni HWM:
+            es dinero, no distancia a un máximo. El DD vs pico sí depende del historial de flujos.
           </div>
 
           {/* Alerts */}

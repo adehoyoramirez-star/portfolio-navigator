@@ -195,9 +195,23 @@ export const CEWS_CONFIG = {
 
   // FIX-AUDIT-C6: Systemic crisis thresholds for tail risk overlay.
   // Antes hardcodeados en tailRisk.ts (VIX>40, creditSpread>5, etc.).
+  //
+  // FIX-DEDUP-SYSTEMIC (22-Nov-2026): ELIMINADA la banda SYSTEMIC_STRESS
+  // (VIX > 35 && creditSpread > 3.5, overlay 0.45). Violaba la regla
+  // institucional «una señal, una capa» (AGENTS.md → SIGNAL_REGISTRY):
+  //   · vixCluster.danger = 35 y creditSpread.danger = 3.5 (CEWS_CONFIG.
+  //     THRESHOLDS, arriba) son EXACTAMENTE estos dos umbrales.
+  //   · El override de régimen ya convierte creditSpread > 3.5% en CONTRACTION.
+  // Misma variable, mismos umbrales, misma dirección y mismo mecanismo
+  // gradual que la penalización de régimen → doble conteo puro.
+  // Caso real 22-Nov-2026: VIX 35,9 + spread 3,52% aplicaba ×0.45 encima de
+  // una penalización de régimen de ×0.706 y del ×0.40 del bear-veto.
+  // Se conservan los gates NO solapados con el régimen:
+  //   · DISFUNCTIONAL (VIX 40 + spread 5.0): mucho más extremo, no se solapa.
+  //   · ELEVATED (VIX 30 + stressScore 7): no depende del spread, mide la
+  //     dislocación agregada (MOVE, DXY, WTI), dimensión distinta.
   SYSTEMIC_CRISIS: {
     DISFUNCTIONAL:   { vix: 40, creditSpread: 5.0, overlay: 0.35 },
-    SYSTEMIC_STRESS: { vix: 35, creditSpread: 3.5, overlay: 0.45 },
     ELEVATED:        { vix: 30, stressScore: 7,  overlay: 0.60 },
   },
 } as const;
@@ -266,6 +280,41 @@ export const TAIL_RISK_CONFIG = {
     L5:   { threshold: 0.32,  name: "PROTECCIÓN MÁXIMA",     overlay: 0.05, reduction: 0.95 },
   },
   MIN_ALLOCATION: 0.05,
+} as const;
+
+// ── DEFENSIVE STACK — SUELO DE LAS CAPAS LENTAS ───────────────────────────
+// FIX-STACK-FLOOR (22-Nov-2026)
+//
+// PROBLEMA: las capas defensivas se multiplicaban sin tope entre sí. Estado
+// real monitorizado el 22-Nov-2026:
+//     volTarget 0.63 × régimen 0.706 × breadth 0.40 = 0.178 (Σtarget 18.2%)
+// y, encima, Kill Switch L2 ×0.50 → 8% invertido / 92% retenido.
+// Con ese 8% el motor ordenaba vender €12.542 (72% de la cartera) mientras:
+//   Fear & Greed 11 (extreme fear) · RSI S&P 24.5 · BTC -68% bajo Power Law
+//   prob. crisis 17.2% · p(expansión) 73% · CEWS 6/12 WATCH
+//
+// CAUSA: las capas NO son independientes. vol target, penalización de régimen
+// y gates de tendencia/breadth observan el MISMO factor latente (estrés de
+// mercado). Multiplicarlas no protege cuatro veces: amplifica un único shock
+// hasta la liquidación forzada en el mínimo.
+//
+// REGLA: las capas LENTAS no pueden reducir la exposición por debajo del suelo
+// del régimen. Las capas RÁPIDAS (Kill Switch por drawdown real, crisis
+// sistémica disfuncional, correlation panic) son específicas de cartera y
+// actúan DESPUÉS, SIN suelo: un stop-loss nunca se suaviza por una regla de
+// escala. Si el mercado entra en pánico real, siguen mandando ellas.
+//
+// SLOW_FLOOR es el mínimo de exposición que puede imponer la pila lenta.
+//   EXPANSION 0.60 — el vol target no puede dejar la cartera en cash en tendencia.
+//   CONTRACTION 0.25 — de-risk parcial, no liquidación.
+//   CRISIS 0.10 — solo el stop rápido puede ir por debajo.
+export const DEFENSIVE_STACK_CONFIG = {
+  SLOW_FLOOR: {
+    EXPANSION:   0.60,
+    CONTRACTION: 0.25,
+    CRISIS:      0.10,
+  } as Readonly<Record<string, number>>,
+  SLOW_FLOOR_DEFAULT: 0.25,
 } as const;
 
 // ── CORE SIGNAL WEIGHTS (FIX-AUDIT-C8) ────────────────────────────────────

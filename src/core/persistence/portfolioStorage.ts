@@ -27,11 +27,15 @@
 //   Nosotros hacemos lo mismo: primer snapshot del día = snapshot definitivo.
 // ===============================================
 
+import { safeSetItem } from "@/core/persistence/storageHygiene";
+
 const STORAGE_KEY  = "olympus_portfolio_v1";
 const MACRO_KEY    = "olympus_macro_v1";
 const REGIME_KEY   = "olympus_regime_history_v1";
 // FIX-HISTORY-01: nueva clave para snapshots diarios
 const SNAPSHOT_KEY = "olympus_daily_snapshots_v1";
+/** Exportada para que la reconciliación del HWM use la misma fuente de NAV histórico. */
+export const DAILY_SNAPSHOTS_KEY = SNAPSHOT_KEY;
 
 export interface PersistedPosition {
   ticker: string;
@@ -115,7 +119,9 @@ export interface DailySnapshot {
 // ==================== PORTFOLIO ====================
 
 export function savePortfolio(data: PersistedPortfolio): void {
-  try { localStorage.setItem(STORAGE_KEY, JSON.stringify(data)); }
+  // FIX-QUOTA-01: el portafolio es la fuente de verdad. Si no cabe, se liberan
+  // históricos recortables y se reintenta antes de darlo por perdido.
+  try { safeSetItem(STORAGE_KEY, JSON.stringify(data)); }
   catch (e) { console.warn("savePortfolio error:", e); }
 }
 
@@ -132,7 +138,7 @@ export function loadPortfolio(): PersistedPortfolio | null {
 // ==================== MACRO ====================
 
 export function saveMacro(data: PersistedMacro): void {
-  try { localStorage.setItem(MACRO_KEY, JSON.stringify(data)); }
+  try { safeSetItem(MACRO_KEY, JSON.stringify(data)); }
   catch (e) { console.warn("saveMacro error:", e); }
 }
 

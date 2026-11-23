@@ -18,6 +18,24 @@
 
 import { DEFAULT_POSITIONS, RISK_FREE_RATE_DAILY } from '../../lib/constants';
 import { fetchRealMarketData } from '../../lib/marketData';
+import { computeUnifiedDrawdown, adjustHighWaterMarkForCashFlow, HWM_STORAGE_KEY } from '../risk/drawdown';
+
+// ── HWM COMPARTIDO CON EL DASHBOARD ──────────────────────────
+// FIX-DD-SINGLE-SOURCE (22-Nov-2026): este monitor arrancaba con un pico fijo
+// de 6.622 € (buildInitialState) y calculaba el drawdown con su propia fórmula,
+// así que el panel mostraba −20,4% mientras Portfolio Analytics mostraba −17,9%
+// para el MISMO instante y la MISMA cartera. Ahora el pico de referencia es el
+// HWM persistido que usa el dashboard (contrato único de drawdown).
+function loadSharedHwm(): number {
+  try {
+    if (typeof localStorage === 'undefined') return 0;
+    const raw = localStorage.getItem(HWM_STORAGE_KEY);
+    const v = raw === null ? NaN : Number(raw);
+    return Number.isFinite(v) && v > 0 ? v : 0;
+  } catch {
+    return 0;
+  }
+}
 
 // ── FUENTE DE DATOS: Yahoo Finance ────────────────────────────
 // Usa fetchRealMarketData() que ya existe y funciona via Supabase Edge Function.
@@ -440,6 +458,9 @@ function generateSmartAlerts(
 
 export class OlympusLiveMonitor {
   private state: LiveMonitorState;
+  /** Liquidez defensiva (fuera del broker): cuenta en el NAV y en el drawdown,
+   *  igual que en el dashboard, pero no en los pesos de asignación. */
+  private defensiveLiquidity = 0;
   private priceTimeoutId?: ReturnType<typeof setTimeout>;
   private riskIntervalId?: ReturnType<typeof setInterval>;
   private listeners: Set<(state: LiveMonitorState) => void> = new Set();
@@ -603,7 +624,7 @@ export class OlympusLiveMonitor {
       });
 
       const totalEquity = updatedPositions.reduce((s, p) => s + p.marketValue, 0) +
-                          this.state.cashBalance;
+                          this.state.cashBalance + this.defensiveLiquidity;
       const totalUnrealizedPnL = updatedPositions.reduce((s, p) => s + p.unrealizedPnL, 0);
       const costBasis = updatedPositions.reduce((s, p) => s + p.avgPrice * p.shares, 0);
       const totalPnLPct = costBasis > 0 ? totalUnrealizedPnL / costBasis : 0;
@@ -673,7 +694,10 @@ export class OlympusLiveMonitor {
   private computeDrawdown(currentEquity: number): DrawdownState {
     const prev = this.state.drawdown;
     const newPeak = Math.max(prev.peakEquity, currentEquity);
-    const currentDD = newPeak > 0 ? (newPeak - currentEquity) / newPeak : 0;
+    // FIX-DD-SINGLE-SOURCE (22-Nov-2026): fórmula canónica única (CONTRACT
+    // v1.0.1, src/core/risk/drawdown.ts). Cualquier cambio de la definición de
+    // drawdown se hace en ESE archivo, no aquí.
+    const currentDD = Math.abs(computeUnifiedDrawdown({ currentTotal: currentEquity, hwm: newPeak }));
     const ddDays = currentDD > 0.001 ? prev.drawdownDays + 1 : 0;
 
     return {
@@ -721,6 +745,8 @@ export class OlympusLiveMonitor {
   syncPortfolio(input: {
     positions: { ticker: string; shares: number; avgPrice: number; price: number }[];
     cash: number;
+    /** Liquidez defensiva: entra en el NAV y en el drawdown (como el dashboard). */
+    defensiveLiquidity?: number;
   }): void {
     const prev = new Map(this.state.positions.map(p => [p.ticker, p]));
     const positions = input.positions
@@ -737,7 +763,13 @@ export class OlympusLiveMonitor {
         });
       });
     const cash = Number.isFinite(input.cash) ? Math.max(0, input.cash) : 0;
-    const equity = positions.reduce((s, p) => s + p.marketValue, 0) + cash;
+    const defensive = Number.isFinite(input.defensiveLiquidity)
+      ? Math.max(0, input.defensiveLiquidity as number)
+      : 0;
+    this.defensiveLiquidity = defensive;
+    // Mismo numerador que el dashboard: posiciones + caja + liquidez defensiva.
+    // Si el numerador difiere, el DD difiere aunque la fórmula sea la misma.
+    const equity = positions.reduce((s, p) => s + p.marketValue, 0) + cash + defensive;
     const firstSync = !this.portfolioSynced;
     this.portfolioSynced = true;
 
@@ -746,9 +778,13 @@ export class OlympusLiveMonitor {
     let dailyReturns = this.state.dailyReturns;
     let alerts = this.state.alerts;
     if (firstSync) {
+      // El pico NO se inventa: si el dashboard ya persistió un HWM válido, ése
+      // es la referencia. Sin HWM previo, baseline = NAV actual (DD = 0).
+      const baseline = Math.max(equity, loadSharedHwm());
+      const dd = Math.abs(computeUnifiedDrawdown({ currentTotal: equity, hwm: baseline }));
       drawdown = {
-        currentDrawdown: 0, peakEquity: equity, troughEquity: equity,
-        maxDrawdown: 0, drawdownDays: 0, recoveryTarget: equity,
+        currentDrawdown: dd, peakEquity: baseline, troughEquity: equity,
+        maxDrawdown: dd, drawdownDays: 0, recoveryTarget: baseline,
       };
       equityCurve = [{ timestamp: Date.now(), equity }];
       dailyReturns = [];
@@ -769,6 +805,26 @@ export class OlympusLiveMonitor {
     this.emit();
   }
 
+  // ── FLUJOS EXTERNOS DE CAPITAL ───────────────────────────────
+  // FIX-HWM-FLOWS (Nov-2026), mismo contrato que el dashboard: un depósito o
+  // una retirada NO es rendimiento. Sin esto, retirar caja dejaba el pico alto
+  // para siempre y generaba un drawdown fantasma + alertas de "Drawdown crítico"
+  // y DCA escalado sobre una pérdida que nunca ocurrió.
+  recordExternalCashFlow(cashFlow: number): void {
+    if (!Number.isFinite(cashFlow) || cashFlow === 0) return;
+    const dd = this.state.drawdown;
+    const newPeak = adjustHighWaterMarkForCashFlow({
+      hwm: dd.peakEquity,
+      cashFlow,
+      currentTotal: this.state.totalEquity + cashFlow,
+    });
+    this.state = {
+      ...this.state,
+      drawdown: { ...dd, peakEquity: newPeak, recoveryTarget: newPeak },
+    };
+    this.emit();
+  }
+
   // ── ACTUALIZACIÓN MANUAL DE PRECIOS ─────────────────────────
 
   updatePriceManual(ticker: string, price: number): void {
@@ -776,7 +832,7 @@ export class OlympusLiveMonitor {
       if (p.ticker !== ticker) return p;
       return computePositionPnL({ ...p, livePrice: price, priceSource: 'MANUAL', lastUpdate: Date.now() });
     });
-    const totalEquity = positions.reduce((s, p) => s + p.marketValue, 0) + this.state.cashBalance;
+    const totalEquity = positions.reduce((s, p) => s + p.marketValue, 0) + this.state.cashBalance + this.defensiveLiquidity;
     this.state = {
       ...this.state,
       positions: positions.map(p => ({ ...p, weight: totalEquity > 0 ? p.marketValue / totalEquity : 0 })),

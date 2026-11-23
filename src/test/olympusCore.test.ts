@@ -12,7 +12,7 @@ import {
 } from "../core/engine/olympusV3";
 import { OLYMPUS_CORE } from "../core/config/engineConfig";
 import { computeBtcTotalRisk } from "../core/backtest/compositeMetrics";
-import { computeUnifiedDrawdown, updateHighWaterMark } from "../core/risk/drawdown";
+import { computeUnifiedDrawdown, updateHighWaterMark, adjustHighWaterMarkForCashFlow } from "../core/risk/drawdown";
 import {
   computeShadowDivergence,
   computeShadowTrack,
@@ -233,6 +233,26 @@ describe("CONTRACT v1.0.1 — denominador de drawdown único (live ≡ backtest)
   test("updateHighWaterMark: sube solo con nuevos máximos; nunca baja", () => {
     expect(updateHighWaterMark(11000, 10000)).toEqual({ hwm: 11000, changed: true });
     expect(updateHighWaterMark(9000, 10000)).toEqual({ hwm: 10000, changed: false });
+  });
+  test("FIX-HWM-FLOWS: una retirada externa no crea drawdown fantasma", () => {
+    // 15.000 € con HWM 16.000 (DD -6,25%). El usuario retira 3.000 € (NAV 12.000).
+    const ddBefore = computeUnifiedDrawdown({ currentTotal: 15000, hwm: 16000 });
+    const newHwm = adjustHighWaterMarkForCashFlow({ hwm: 16000, cashFlow: -3000, currentTotal: 12000 });
+    expect(newHwm).toBeCloseTo(12800, 6);
+    expect(computeUnifiedDrawdown({ currentTotal: 12000, hwm: newHwm })).toBeCloseTo(ddBefore, 10);
+    // Sin el ajuste, el HWM quedaría en 16.000 → DD -25% inventado.
+    expect(computeUnifiedDrawdown({ currentTotal: 12000, hwm: 16000 })).toBeCloseTo(-0.25, 10);
+  });
+  test("FIX-HWM-FLOWS: un depósito tampoco diluye el drawdown existente", () => {
+    const ddBefore = computeUnifiedDrawdown({ currentTotal: 15000, hwm: 16000 });
+    const newHwm = adjustHighWaterMarkForCashFlow({ hwm: 16000, cashFlow: 5000, currentTotal: 20000 });
+    expect(computeUnifiedDrawdown({ currentTotal: 20000, hwm: newHwm })).toBeCloseTo(ddBefore, 10);
+  });
+  test("FIX-HWM-FLOWS: sin flujo o sin HWM previo → no-op / baseline en el NAV actual", () => {
+    expect(adjustHighWaterMarkForCashFlow({ hwm: 16000, cashFlow: 0, currentTotal: 15000 })).toBe(16000);
+    expect(adjustHighWaterMarkForCashFlow({ hwm: 0, cashFlow: -500, currentTotal: 15000 })).toBe(15000);
+    // Retirada superior al patrimonio previo → nunca deja el peak bajo el NAV actual.
+    expect(adjustHighWaterMarkForCashFlow({ hwm: 1000, cashFlow: -5000, currentTotal: 500 })).toBeGreaterThanOrEqual(500);
   });
   test("TD1: drawdown de cartera por rebalanceo activa defensivas v5.3 y no altera CORE", () => {
     const withDD = runOlympusEngine(coreInput({

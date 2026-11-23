@@ -44,7 +44,16 @@ import { calculateCorrelationMatrix, sortinoRatioReal, betaVsBenchmark, jensenAl
 import { computeRealizedReturns, recordCurrentPositions, loadPositionHistory } from "@/core/data/positionHistory";
 import { calculateRSI, calculateZScore } from "@/core/data/indicators";
 import { runOlympusEngine, AssetInput } from "@/core/engine/olympusV3";
-import { computeUnifiedDrawdown, updateHighWaterMark } from "@/core/risk/drawdown";
+import { useOrderExecutionWorkflow, type PortfolioCash, type TradeRecord } from "@/core/execution/useOrderExecutionWorkflow";
+import { OrderExecutionDialog, RebalanceProposalButton, SmartDcaProposalButton } from "@/dashboard/OrderExecutionFlow";
+import { computeUnifiedDrawdown, reconcileHighWaterMark, updateHighWaterMark, adjustHighWaterMarkForCashFlow } from "@/core/risk/drawdown";
+// FIX-DD-SINGLE-SOURCE (Nov-2026): el monitor en vivo debe ver los flujos
+// externos de capital, o un depósito/retirada vuelve a crear drawdown fantasma
+// en su propio pico (el dashboard ya lo corrige vía adjustHighWaterMarkForCashFlow).
+import { getLiveMonitor } from "@/core/monitor/liveMonitor";
+// FIX-HWM-RECONCILE (Nov-2026): el pico persistido se contrasta con el histórico
+// diario y con el capital aportado; si es imposible, se corrige y se reporta.
+import { loadObservedTotals, reconcilePersistedHwm } from "@/core/risk/hwmReconcile";
 import {
   computeShadowDivergence,
   computeShadowTrack,
@@ -288,6 +297,43 @@ function loadShadowHistory(): ShadowSnapshot[] {
   return [];
 }
 
+// ── HWM PERSISTIDO — FIX-HWM-FLOWS (Nov-2026) ─────────────────────────────
+// Contrato v1.2: el High-Water Mark es un índice de RENDIMIENTO, no de NAV.
+//   - Clave versionada (`_v2`): la v1 comparaba euros e ignoraba los flujos
+//     externos, así que una retirada dejaba un drawdown fantasma permanente.
+//   - Migración única: un HWM legacy NO se puede reconciliar hacia atrás (no se
+//     guardó el histórico de aportaciones/retiradas), y la evidencia de que
+//     estaba envenenado es que superaba el patrimonio aportado. Se conserva en
+//     `olympus_hwm_legacy_backup` (auditoría) y se re-baselinea al NAV real
+//     actual: mejor un DD que empieza limpio hoy que una alerta falsa eterna.
+const HWM_KEY = "olympus_hwm_v2";
+const HWM_LEGACY_KEY = "olympus_hwm";
+const HWM_LEGACY_BACKUP_KEY = "olympus_hwm_legacy_backup";
+
+function loadPersistedHwm(): number {
+  try {
+    const v2 = Number(localStorage.getItem(HWM_KEY));
+    if (Number.isFinite(v2) && v2 > 0) return v2;
+    const legacy = Number(localStorage.getItem(HWM_LEGACY_KEY));
+    if (Number.isFinite(legacy) && legacy > 0) {
+      localStorage.setItem(HWM_LEGACY_BACKUP_KEY, String(legacy));
+      localStorage.removeItem(HWM_LEGACY_KEY);
+      console.warn(
+        `[HWM] HWM legacy ${legacy.toFixed(2)}€ retirado (precios fallback/flujos no ajustados) → ` +
+        `re-baseline al NAV real actual. Copia guardada en ${HWM_LEGACY_BACKUP_KEY}.`,
+      );
+    }
+  } catch { /* localStorage no disponible → HWM en memoria */ }
+  return 0;
+}
+
+function clearPersistedHwm(): void {
+  try {
+    localStorage.removeItem(HWM_KEY);
+    localStorage.removeItem(HWM_LEGACY_KEY);
+  } catch { /* best-effort */ }
+}
+
 const InstitutionalDashboard: React.FC = () => {
   const [portfolio, setPortfolio] = useState<Portfolio>(initialPortfolio);
 
@@ -299,7 +345,7 @@ const InstitutionalDashboard: React.FC = () => {
   //   UNA sola actualización de estado. El HWM nunca ve un NAV parcial.
   //   Hedge-fund standard: Bridgewater, AQR, Millennium — el patrimonio
   //   total es una cifra única. Las subcuentas son derivaciones, no fuentes.
-  interface PortfolioCash { operational: number; defensive: number; }
+
   const [portfolioCash, setPortfolioCash] = useState<PortfolioCash>(() => ({
     operational: portfolio.cashReserve,
     defensive: (() => { try { return parseFloat(localStorage.getItem('olympus_defensive_liq') ?? '0') || 0; } catch { return 0; } })(),
@@ -447,31 +493,9 @@ const formatCurrency = (value: number): string => {
   const [totalNetContributions, setTotalNetContributions] = useState<number | null>(null);
 
 
-  // MEJORA-9: Log de operaciones ejecutadas — persiste en localStorage
-  // Cada vez que el usuario confirma una operación real, se registra aquí.
-  interface TradeRecord {
-    id: string;
-    date: string;           // ISO timestamp
-    ticker: string;
-    name: string;
-    action: 'BUY' | 'SELL';
-    shares: number;
-    priceExecuted: number;  // precio real al que se ejecutó en el broker
-    totalCost: number;      // shares * priceExecuted
-    source: 'DCA' | 'REBALANCE' | 'MANUAL';
-    regime: string;
-    notes?: string;
-  }
   const [tradeLog, setTradeLog] = useState<TradeRecord[]>(() => {
     try { return JSON.parse(localStorage.getItem('olympus_trade_log') ?? '[]'); } catch { return []; }
   });
-  // Modal de confirmación de operación ejecutada
-  const [pendingTrade, setPendingTrade] = useState<{
-    ticker: string; name: string; action: 'BUY' | 'SELL';
-    suggestedShares: number; suggestedPrice: number; source: 'DCA' | 'REBALANCE';
-  } | null>(null);
-  const [execPrice, setExecPrice] = useState<number>(0);
-  const [execShares, setExecShares] = useState<number>(0);
 
   const [uraniumSpot, setUraniumSpot] = useState<number | undefined>(() => loadCycleManual().uraniumSpot);
   const [uraniumLT, setUraniumLT] = useState<number | undefined>(() => loadCycleManual().uraniumLT);
@@ -1065,32 +1089,102 @@ const formatCurrency = (value: number): string => {
   //   ANTES: mover cash de cashReserve → defensiveLiquidity creaba un DD fantasma.
   //   El total real de riqueza es posiciones + cash broker + liquidez apartada.
   //   El HWM ahora refleja el patrimonio TOTAL, no solo la parte en broker.
-  const HWM_KEY = "olympus_hwm";
-  const hwmRef = useRef<number>(Number(localStorage.getItem(HWM_KEY)) || 0);
+  const hwmRef = useRef<number>(loadPersistedHwm());
   const [hwmResetKey, setHwmResetKey] = useState(0);
+  // FIX-HWM-PLACEHOLDER (Nov-2026): el HWM solo se escribe con precios REALES.
+  // ANTES: el primer render usaba los precios fallback de core/types/portfolio.ts
+  // (BTC 85.000, WLG 70, PPFB 72…) y el efecto de HWM los persistía como máximo
+  // histórico → DD fantasma desde el arranque. Si falta cualquier precio real
+  // (Yahoo caído) tampoco se escribe: el peak se congela, nunca se inventa.
+  const pricesReady = useMemo(() => {
+    if (!marketData) return false;
+    return portfolio.assets.every(a => {
+      const p = marketData.prices[a.ticker];
+      return typeof p === "number" && p > 0;
+    });
+  }, [marketData, portfolio.assets]);
+  // FIX-KS-RECONCILED-DD (Nov-2026): el Kill Switch debe consumir el DD de un
+  // pico RECONCILIADO, no del HWM persistido a secas. Antes la corrección sólo
+  // llegaba en un useEffect (después del primer render): el motor ya había
+  // ejecutado una pasada con el pico fantasma y el rebalanceo pedía vender.
+  // La reconciliación se aplica aquí en memoria con la MISMA función pura que
+  // usa el efecto de persistencia → motor, panel y localStorage coinciden.
+  const observedTotals = useMemo(() => loadObservedTotals(), []);
+  const reconciledHwm = useMemo(() => {
+    const currentTotal = totalPortfolioValue + cashReserve + defensiveLiquidity;
+    return reconcileHighWaterMark({
+      storedHwm: hwmRef.current,
+      currentTotal,
+      netContributions: totalNetContributions,
+      observedTotals,
+    }).hwm;
+  }, [totalPortfolioValue, cashReserve, defensiveLiquidity, hwmResetKey, totalNetContributions, observedTotals]);
   const portfolioDrawdown = useMemo(() => {
     const currentTotal = totalPortfolioValue + cashReserve + defensiveLiquidity;
     // CONTRACT v1.0.1: fórmula canónica única compartida con backtestEngine
     // (src/core/risk/drawdown.ts — LIVE/BACKTEST DD unificado, Phase 11 §11).
-    return computeUnifiedDrawdown({ currentTotal, hwm: hwmRef.current });
-  }, [totalPortfolioValue, cashReserve, defensiveLiquidity, hwmResetKey]);
+    return computeUnifiedDrawdown({ currentTotal, hwm: reconciledHwm });
+  }, [totalPortfolioValue, cashReserve, defensiveLiquidity, reconciledHwm]);
+  // FIX-KS-PLACEHOLDER (Nov-2026): con precios de catálogo (Yahoo sin datos para
+  // un ticker) el NAV mezcla precios reales y de relleno → DD inventado → el
+  // Kill Switch pedía vender sobre una pérdida inexistente. Ésa es la misma
+  // mecánica que envenenó el HWM. Si no están TODOS los precios reales, el motor
+  // recibe el último DD válido: no escala el stop con datos falsos y tampoco lo
+  // regala a 0% (que apagaría la protección).
+  const lastValidDrawdownRef = useRef(0);
+  const engineDrawdown = useMemo(() => {
+    if (pricesReady) {
+      lastValidDrawdownRef.current = portfolioDrawdown;
+      return portfolioDrawdown;
+    }
+    return lastValidDrawdownRef.current;
+  }, [pricesReady, portfolioDrawdown]);
   // Persistir HWM como efecto puro (separa calculo de side-effect)
   useEffect(() => {
+    if (!pricesReady) return;
     const currentTotal = totalPortfolioValue + cashReserve + defensiveLiquidity;
     // CONTRACT v1.0.1: regla de HWM canónica compartida (src/core/risk/drawdown.ts).
     const { hwm, changed } = updateHighWaterMark(currentTotal, hwmRef.current);
     if (changed) {
       hwmRef.current = hwm;
-      localStorage.setItem(HWM_KEY, String(hwm));
+      try { localStorage.setItem(HWM_KEY, String(hwm)); } catch { /* best-effort */ }
     }
-  }, [totalPortfolioValue, cashReserve, defensiveLiquidity, hwmResetKey]);
+  }, [totalPortfolioValue, cashReserve, defensiveLiquidity, hwmResetKey, pricesReady]);
+  // FIX-HWM-RECONCILE (Nov-2026): un HWM por encima de cualquier NAV observado
+  // (y del capital aportado) no es un pico: es un artefacto. Se corrige al
+  // mayor NAV del histórico diario, que es evidencia durable y auditada.
+  useEffect(() => {
+    if (!pricesReady) return;
+    const currentTotal = totalPortfolioValue + cashReserve + defensiveLiquidity;
+    const res = reconcilePersistedHwm({ currentTotal, netContributions: totalNetContributions });
+    if (res.changed) {
+      hwmRef.current = res.hwm;
+      setHwmResetKey(k => k + 1);
+    }
+  }, [pricesReady, totalPortfolioValue, cashReserve, defensiveLiquidity, totalNetContributions]);
   const handleResetHWM = useCallback(() => {
     if (window.confirm("¿Resetear el High-Water Mark al valor actual de la cartera?\n\nEsto reinicia el drawdown al 0%. Úsalo solo cuando:\n• Cambiaste la composición de la cartera (más/menos shares)\n• Hiciste pruebas que inflaron artificialmente el HWM\n• Quieres reiniciar la medición desde hoy")) {
       hwmRef.current = 0;
-      localStorage.removeItem(HWM_KEY);
+      clearPersistedHwm();
       setHwmResetKey(k => k + 1);
     }
   }, []);
+  // FIX-HWM-FLOWS (Nov-2026): depósito/retirada externa = flujo de CAPITAL, no
+  // rendimiento. ANTES solo se tocaba el cash y el HWM quedaba alto para siempre
+  // → drawdown fantasma (caso real −17,5% con retorno real −6,1%) y Kill Switch
+  // pidiendo vender el 50% de la cartera sin que hubiera caída. Ahora el HWM se
+  // reescala en la misma proporción que el NAV (ver adjustHighWaterMarkForCashFlow).
+  const applyExternalCashFlow = useCallback((cashFlow: number) => {
+    if (!pricesReady || !Number.isFinite(cashFlow) || cashFlow === 0) return;
+    const currentTotal = totalPortfolioValue + cashReserve + defensiveLiquidity;
+    const newHwm = adjustHighWaterMarkForCashFlow({
+      hwm: hwmRef.current,
+      cashFlow,
+      currentTotal: currentTotal + cashFlow,
+    });
+    hwmRef.current = newHwm;
+    try { localStorage.setItem(HWM_KEY, String(newHwm)); } catch { /* best-effort */ }
+  }, [pricesReady, totalPortfolioValue, cashReserve, defensiveLiquidity]);
 
   const effectiveCEWSHistory = useMemo(() => {
     if (cewsHistory.length >= 4) return cewsHistory;
@@ -1367,7 +1461,7 @@ soxRsiWeekly,
         cbLiquidityGrowth: marketData?.cbLiquidityGrowth,
       },
       covMatrix: dynamicCovResult?.covMatrix ?? marketData?.covMatrix,
-      portfolioDrawdown,
+      portfolioDrawdown: engineDrawdown,
       portfolioRealizedVol,
       erpValue,
       liquidityGrowth,
@@ -1411,7 +1505,7 @@ soxRsiWeekly,
   // FIX-KALMAN-02: kalmanWeights añadido a deps por la misma razón.
   // MEJORA-7: walkForwardResult añadido para que el blend autocorregido se propague.
   // FIX-AUDIT-TRANSVERSAL-R3: regimeHistory añadido a deps para regimeDuration.
-  }, [assetInputs, corrMatrix, vix, yieldSpread, creditSpread, m2Growth, moveIndex, dxy, btcVol, wtiOil, erpValue, liquidityGrowth, dynamicCovResult, marketData?.covMatrix, marketData?.cbLiquidityGrowth, portfolioDrawdown, portfolioRealizedVol, effectiveCEWSHistory, kalmanWeights, regimeChangeCounter, walkForwardResult, mvrvRatio, puellMultiple, btcRsiWeekly, availableCash, totalPortfolioValue, cycleTopResult, regimeHistory, institutionalBreadthState]);
+  }, [assetInputs, corrMatrix, vix, yieldSpread, creditSpread, m2Growth, moveIndex, dxy, btcVol, wtiOil, erpValue, liquidityGrowth, dynamicCovResult, marketData?.covMatrix, marketData?.cbLiquidityGrowth, engineDrawdown, portfolioRealizedVol, effectiveCEWSHistory, kalmanWeights, regimeChangeCounter, walkForwardResult, mvrvRatio, puellMultiple, btcRsiWeekly, availableCash, totalPortfolioValue, cycleTopResult, regimeHistory, institutionalBreadthState]);
 
   // ── CORE shadow: divergencia v5.3 vs CORE (solo observabilidad) ──
   const [shadowHistory, setShadowHistory] = useState<ShadowSnapshot[]>(loadShadowHistory);
@@ -2145,101 +2239,27 @@ soxRsiWeekly,
 
 
 
-  // Botón "Usar Liquidez Defensiva" (después de un ataque manual)
-  // MEJORA-9: Confirmar operación ejecutada en broker
-  // Actualiza shares, recalcula avgPrice y descuenta del cashReserve automáticamente.
-  const confirmTradeExecution = () => {
-    if (!pendingTrade || execShares <= 0 || execPrice <= 0) return;
-    const { ticker, name, action, source } = pendingTrade;
-    const totalCost = execShares * execPrice;
-
-    // FIX-FUND-TACTICAL (Nov-2026): una compra no puede crear participaciones sin
-    // salida de caja. Antes se descontaba solo `cashReserve` con Math.max(0, …):
-    // si el plan incluía el tramo táctico (war chest) sin transferencia previa,
-    // el bróker quedaba en 0 y el NAV subía sin contrapartida de efectivo.
-    // Ahora: la caja operativa se completa con liquidez defensiva en UNA sola
-    // actualización (atómica) y, si tampoco alcanza, la operación NO se registra.
-    if (action === 'BUY') {
-      const shortfall = totalCost - cashReserve;
-      if (shortfall > defensiveLiquidity + 1e-9) {
-        window.alert(
-          `Fondos insuficientes para registrar la compra.\n\n` +
-          `Coste: €${totalCost.toFixed(2)}\n` +
-          `Caja operativa: €${cashReserve.toFixed(2)}\n` +
-          `Liquidez defensiva: €${defensiveLiquidity.toFixed(2)}\n\n` +
-          `Transfiere liquidez defensiva a la caja del bróker antes de ejecutar.`
-        );
-        return;
+  const orderWorkflow = useOrderExecutionWorkflow({
+    portfolio,
+    setPortfolio,
+    portfolioCash,
+    setPortfolioCash,
+    marketData,
+    engineResult,
+    staleDataBlock,
+    apiError,
+    tradeLog,
+    setTradeLog,
+    currentTotalTarget,
+    onRebalanceFill: () => {
+      markRebalanceExecuted();
+      if (currentTotalTarget > 0) {
+        const baseline: DeriskBaseline = { targetPct: currentTotalTarget, ts: Date.now() };
+        writeDeriskBaseline(baseline);
+        setDeriskBaseline(baseline);
       }
-    }
-
-    // 1. Actualizar portfolio (shares + avgPrice)
-    setPortfolio(prev => ({
-      ...prev,
-      assets: prev.assets.map(asset => {
-        if (asset.ticker !== ticker) return asset;
-        if (action === 'BUY') {
-          const newShares = asset.shares + execShares;
-          const newAvg = newShares > 0
-            ? (asset.shares * asset.avgPrice + execShares * execPrice) / newShares
-            : execPrice;
-          return { ...asset, shares: newShares, avgPrice: Math.round(newAvg * 100) / 100 };
-        } else {
-          const newShares = Math.max(0, asset.shares - execShares);
-          return { ...asset, shares: newShares }; // avgPrice no cambia al vender
-        }
-      }),
-    }));
-
-    // 2. Actualizar caja y liquidez (atómico: operativa primero, defensiva después)
-    if (action === 'BUY') {
-      setPortfolioCash(prev => {
-        const fromOperational = Math.min(prev.operational, totalCost);
-        const fromDefensive = Math.round((totalCost - fromOperational) * 100) / 100;
-        const newDefensive = Math.max(0, Math.round((prev.defensive - fromDefensive) * 100) / 100);
-        if (fromDefensive > 0) {
-          try { localStorage.setItem('olympus_defensive_liq', String(newDefensive)); } catch {/* best-effort: un fallo de persistencia no debe romper el render */}
-        }
-        return {
-          operational: Math.round((prev.operational - fromOperational) * 100) / 100,
-          defensive: newDefensive,
-        };
-      });
-    } else {
-      setCashReserve(prev => Math.round((prev + totalCost) * 100) / 100);
-    }
-
-    // 3. Registrar en trade log
-    const record: TradeRecord = {
-      id: `${Date.now()}-${ticker}`,
-      date: new Date().toISOString(),
-      ticker, name, action,
-      shares: execShares,
-      priceExecuted: execPrice,
-      totalCost,
-      source,
-      regime: engineResult?.regime ?? 'UNKNOWN',
-    };
-    const newLog = [record, ...tradeLog];
-    setTradeLog(newLog);
-    try { localStorage.setItem('olympus_trade_log', JSON.stringify(newLog.slice(0, 200))); } catch {/* best-effort: un fallo de persistencia no debe romper el render */}
-
-    // 4. FIX-DERISK-BANNER: un rebalanceo ejecutado ES el nuevo punto de
-    //    referencia del evento de de-risking (el detector compara contra el
-    //    Σtarget del último rebalanceo). Sin esto el banner quedaría encendido
-    //    para siempre tras el primer hueco de 5 pp.
-    if (source === 'REBALANCE') markRebalanceExecuted();
-    if (source === 'REBALANCE' && currentTotalTarget > 0) {
-      const baseline: DeriskBaseline = { targetPct: currentTotalTarget, ts: Date.now() };
-      writeDeriskBaseline(baseline);
-      setDeriskBaseline(baseline);
-    }
-
-    // 5. Cerrar modal
-    setPendingTrade(null);
-    setExecPrice(0);
-    setExecShares(0);
-  };
+    },
+  });
 
   const rebalanceFinal = useMemo(() => {
     // FIX-AUDIT-R2 N3 v2: rebalanceFinal en ALL_CASH ahora emite sell-all explícito.
@@ -4556,7 +4576,7 @@ soxRsiWeekly,
                 onChange={(e) => setDepositAmount(Math.max(0, Number(e.target.value) || 0))}
                 style={{ width: "75px", background: "#0f172a", border: "1px solid #10b981", color: "#10b981", borderRadius: "4px", padding: "2px 4px", fontSize: "0.7rem" }} />
               <button
-                onClick={() => { if (depositAmount > 0) { setCashReserve(prev => prev + depositAmount); setTotalNetContributions(prev => (prev ?? 0) + depositAmount); setDepositAmount(0); } }}
+                onClick={() => { if (depositAmount > 0) { applyExternalCashFlow(depositAmount); getLiveMonitor().recordExternalCashFlow(depositAmount); setCashReserve(prev => prev + depositAmount); setTotalNetContributions(prev => (prev ?? 0) + depositAmount); setDepositAmount(0); } }}
                 disabled={depositAmount <= 0}
                 title="Añadir efectivo externo — aumenta el NAV total"
                 style={{ background: depositAmount > 0 ? "#052e16" : "#1f2937", color: depositAmount > 0 ? "#10b981" : "#4b5563", border: "1px solid #10b981", borderRadius: "4px", padding: "2px 6px", cursor: depositAmount > 0 ? "pointer" : "not-allowed", fontSize: "0.6rem", fontWeight: "bold", whiteSpace: "nowrap" }}
@@ -4565,7 +4585,7 @@ soxRsiWeekly,
                 onChange={(e) => setWithdrawAmount(Math.max(0, Number(e.target.value) || 0))}
                 style={{ width: "75px", background: "#0f172a", border: "1px solid #ef4444", color: "#ef4444", borderRadius: "4px", padding: "2px 4px", fontSize: "0.7rem" }} />
               <button
-                onClick={() => { if (withdrawAmount > 0) { const effective = Math.min(withdrawAmount, cashReserve); setCashReserve(prev => Math.max(0, prev - effective)); setTotalNetContributions(prev => Math.max(0, (prev ?? 0) - effective)); setWithdrawAmount(0); } }}
+                onClick={() => { if (withdrawAmount > 0) { const effective = Math.min(withdrawAmount, cashReserve); applyExternalCashFlow(-effective); getLiveMonitor().recordExternalCashFlow(-effective); setCashReserve(prev => Math.max(0, prev - effective)); setTotalNetContributions(prev => Math.max(0, (prev ?? 0) - effective)); setWithdrawAmount(0); } }}
                 disabled={withdrawAmount <= 0}
                 title="Retirar efectivo — reduce el NAV total"
                 style={{ background: withdrawAmount > 0 ? "#450a0a" : "#1f2937", color: withdrawAmount > 0 ? "#ef4444" : "#4b5563", border: "1px solid #ef4444", borderRadius: "4px", padding: "2px 6px", cursor: withdrawAmount > 0 ? "pointer" : "not-allowed", fontSize: "0.6rem", fontWeight: "bold", whiteSpace: "nowrap" }}
@@ -4830,6 +4850,8 @@ soxRsiWeekly,
       <RealTimeMonitorPanel
         totalPortfolioValue={totalPortfolioValue}
         availableCash={availableCash}
+        defensiveLiquidity={defensiveLiquidity}
+        netContributions={totalNetContributions}
         positions={portfolio.assets.map(a => ({ ticker: a.ticker, shares: a.shares, avgPrice: a.avgPrice, price: a.price }))}
         onManualRefresh={() => refreshMarketData(true)}
         loading={loading}
@@ -5446,26 +5468,14 @@ soxRsiWeekly,
                     </td>
                     <td style={{ padding: "0.5rem" }}>
                       {s._hasSuggestion !== false ? (
-                        <button
-                          onClick={() => {
-                            const asset = portfolio.assets.find(a => a.ticker === s.ticker);
-                            setPendingTrade({
-                              ticker: s.ticker,
-                              name: s.ticker,
-                              action: s.action as 'BUY' | 'SELL',
-                              suggestedShares: s.action === 'SELL' ? s.sharesToSell : s.sharesToBuy,
-                              suggestedPrice: asset?.price ?? 0,
-                              source: 'REBALANCE',
-                            });
-                            setExecShares(s.action === 'SELL' ? s.sharesToSell : s.sharesToBuy);
-                            setExecPrice(asset?.price ?? 0);
-                          }}
-                          style={{
-                            background: "#1e3a5f", color: "#60a5fa", border: "1px solid #3b82f6",
-                            borderRadius: 4, padding: "0.2rem 0.5rem", cursor: "pointer",
-                            fontSize: "0.72rem", whiteSpace: "nowrap",
-                          }}
-                        >Registrar ✓</button>
+                        <RebalanceProposalButton
+                          workflow={orderWorkflow}
+                          ticker={s.ticker}
+                          action={s.action as 'BUY' | 'SELL'}
+                          suggestedShares={s.action === 'SELL' ? s.sharesToSell : s.sharesToBuy}
+                          suggestedPrice={portfolio.assets.find(a => a.ticker === s.ticker)?.price ?? 0}
+                          allCash={s.action === 'SELL' && /ALL_CASH/i.test(s.reason)}
+                        />
                       ) : null}
                     </td>
                   </tr>
@@ -5630,22 +5640,15 @@ soxRsiWeekly,
                     {/* MEJORA-9: Ejecutado en DCA */}
                     <td style={{ padding: "0.5rem" }}>
                       {!a.skipped && (
-                        <button
-                          onClick={() => {
-                            setPendingTrade({
-                              ticker: a.ticker, name: a.name, action: 'BUY',
-                              suggestedShares: a.shares, suggestedPrice: a.pricePerShare,
-                              source: 'DCA',
-                            });
-                            setExecShares(a.shares);
-                            setExecPrice(a.pricePerShare);
-                          }}
-                          style={{
-                            background: "#052e16", color: "#4ade80", border: "1px solid #16a34a",
-                            borderRadius: 4, padding: "0.2rem 0.5rem", cursor: "pointer",
-                            fontSize: "0.72rem", whiteSpace: "nowrap",
-                          }}
-                        >Registrar ✓</button>
+                        <SmartDcaProposalButton
+                          workflow={orderWorkflow}
+                          ticker={a.ticker}
+                          name={a.name}
+                          suggestedShares={a.shares}
+                          suggestedPrice={a.pricePerShare}
+                          actionType={smartDCAResult?.action ?? "WAIT"}
+                          attackMode={smartDCAResult?.attackMode ?? false}
+                        />
                       )}
                     </td>
                   </tr>
@@ -5843,87 +5846,18 @@ soxRsiWeekly,
       </div>
 
       {/* MEJORA-9: Modal de confirmación de operación ejecutada */}
-      {pendingTrade && (
-        <div style={{
-          position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.75)',
-          display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 9999,
-        }}>
-          <div style={{ background: '#1e293b', borderRadius: 12, padding: 28, width: 380, border: '1px solid #3b82f6' }}>
-            <h3 style={{ color: '#60a5fa', marginBottom: 16, fontSize: '1rem' }}>
-              ✓ Confirmar operación ejecutada en broker
-            </h3>
-            <div style={{ background: '#0f172a', borderRadius: 8, padding: '10px 14px', marginBottom: 16, fontSize: '0.85rem' }}>
-              <div style={{ color: '#94a3b8', marginBottom: 4 }}>Motor sugería:</div>
-              <div style={{ color: '#e2e8f0', fontWeight: 600 }}>
-                {pendingTrade.action} {pendingTrade.suggestedShares} × {pendingTrade.ticker} @ €{pendingTrade.suggestedPrice.toFixed(2)}
-              </div>
-              <div style={{ color: '#475569', fontSize: '0.72rem', marginTop: 2 }}>
-                Coste estimado: €{(pendingTrade.suggestedShares * pendingTrade.suggestedPrice).toFixed(2)}
-              </div>
-            </div>
-            <div style={{ marginBottom: 12 }}>
-              <label style={{ fontSize: '0.78rem', color: '#94a3b8', display: 'block', marginBottom: 4 }}>
-                Precio real de ejecución (€/acc)
-              </label>
-              <input type="number" value={execPrice} step="0.01" min={0}
-                onChange={e => setExecPrice(Number(e.target.value))}
-                style={{ width: '100%', boxSizing: 'border-box', background: '#0f172a', border: '1px solid #f59e0b', color: '#fbbf24', borderRadius: 6, padding: '8px 12px', fontSize: '0.9rem' }}
-              />
-            </div>
-            <div style={{ marginBottom: 16 }}>
-              <label style={{ fontSize: '0.78rem', color: '#94a3b8', display: 'block', marginBottom: 4 }}>
-                Acciones realmente {pendingTrade.action === 'BUY' ? 'compradas' : 'vendidas'}
-              </label>
-              <input type="number"
-                value={execShares}
-                step={pendingTrade.ticker === 'BTC-EUR' ? '0.000001' : '1'}
-                min={0}
-                onChange={e => setExecShares(Number(e.target.value))}
-                style={{ width: '100%', boxSizing: 'border-box', background: '#0f172a', border: '1px solid #f59e0b', color: '#fbbf24', borderRadius: 6, padding: '8px 12px', fontSize: '0.9rem' }}
-              />
-            </div>
-            {execPrice > 0 && execShares > 0 && (
-              <div style={{ background: '#052e16', borderRadius: 6, padding: '8px 12px', marginBottom: 14, fontSize: '0.82rem' }}>
-                <div style={{ color: '#4ade80' }}>
-                  Total {pendingTrade.action === 'BUY' ? 'gastado' : 'recibido'}: <strong>€{(execPrice * execShares).toFixed(2)}</strong>
-                </div>
-                <div style={{ color: '#166534', fontSize: '0.72rem', marginTop: 2 }}>
-                  CashReserve {pendingTrade.action === 'BUY' ? 'bajará' : 'subirá'} a €{pendingTrade.action === 'BUY'
-                    ? Math.max(0, cashReserve - execPrice * execShares).toFixed(2)
-                    : (cashReserve + execPrice * execShares).toFixed(2)}
-                </div>
-              </div>
-            )}
-            <div style={{ display: 'flex', gap: 10 }}>
-              <button
-                onClick={confirmTradeExecution}
-                disabled={execPrice <= 0 || execShares <= 0}
-                style={{
-                  flex: 1, background: execPrice > 0 && execShares > 0 ? '#16a34a' : '#374151',
-                  color: 'white', border: 'none', borderRadius: 6, padding: '10px',
-                  cursor: execPrice > 0 && execShares > 0 ? 'pointer' : 'not-allowed',
-                  fontWeight: 700, fontSize: '0.85rem',
-                }}
-              >Confirmar y actualizar cartera</button>
-              <button
-                onClick={() => { setPendingTrade(null); setExecPrice(0); setExecShares(0); }}
-                style={{ background: '#374151', color: '#9ca3af', border: 'none', borderRadius: 6, padding: '10px 16px', cursor: 'pointer', fontSize: '0.85rem' }}
-              >Cancelar</button>
-            </div>
-          </div>
-        </div>
-      )}
+      <OrderExecutionDialog workflow={orderWorkflow} defensiveLiquidity={defensiveLiquidity} />
 
-      {/* MEJORA-9: Log de operaciones ejecutadas */}
+  {/* Historial de fills externos recibidos y conciliados */}
       {tradeLog.length > 0 && (
         <div style={styles.card}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14 }}>
-            <h2 style={{ margin: 0 }}>📒 Historial de Operaciones Ejecutadas</h2>
+            <h2 style={{ margin: 0 }}>📒 Historial local de operaciones reportadas</h2>
             <button
               onClick={() => {
-                const csv = ['Fecha,Ticker,Acción,Acciones,Precio,Total,Régimen,Fuente',
+                const csv = ['Registro,Fecha ejecución externa,Ticker,Acción,Acciones,Precio,Total,Régimen,Fuente,Estado,ID autorización,Reportado por',
                   ...tradeLog.map(t =>
-                    `${new Date(t.date).toLocaleDateString('es-ES')},${t.ticker},${t.action},${t.shares},${t.priceExecuted.toFixed(4)},${t.totalCost.toFixed(2)},${t.regime},${t.source}`
+                    `${new Date(t.date).toLocaleString('es-ES')},${t.externalExecutedAt ? new Date(t.externalExecutedAt).toLocaleString('es-ES') : ''},${t.ticker},${t.action},${t.shares},${t.priceExecuted.toFixed(4)},${t.totalCost.toFixed(2)},${t.regime},${t.source},${t.lifecycle ?? 'LEGACY'},${t.authorizationId ?? ''},${t.reportedBy ?? ''}`
                   )].join('\n');
                 const blob = new Blob([csv], { type: 'text/csv' });
                 const url = URL.createObjectURL(blob);
@@ -5938,7 +5872,8 @@ soxRsiWeekly,
             <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.82rem' }}>
               <thead>
                 <tr style={{ borderBottom: '1px solid #374151', color: '#6b7280' }}>
-                  <th style={{ textAlign: 'left', padding: '0.4rem 0.6rem' }}>Fecha</th>
+                  <th style={{ textAlign: 'left', padding: '0.4rem 0.6rem' }}>Registro</th>
+                  <th style={{ textAlign: 'left', padding: '0.4rem 0.6rem' }}>Ejecución externa</th>
                   <th style={{ textAlign: 'left', padding: '0.4rem 0.6rem' }}>Activo</th>
                   <th style={{ textAlign: 'center', padding: '0.4rem 0.6rem' }}>Acción</th>
                   <th style={{ textAlign: 'right', padding: '0.4rem 0.6rem' }}>Acciones</th>
@@ -5946,6 +5881,7 @@ soxRsiWeekly,
                   <th style={{ textAlign: 'right', padding: '0.4rem 0.6rem' }}>Total</th>
                   <th style={{ textAlign: 'left', padding: '0.4rem 0.6rem' }}>Régimen</th>
                   <th style={{ textAlign: 'left', padding: '0.4rem 0.6rem' }}>Fuente</th>
+                  <th style={{ textAlign: 'left', padding: '0.4rem 0.6rem' }}>Estado</th>
                 </tr>
               </thead>
               <tbody>
@@ -5953,6 +5889,11 @@ soxRsiWeekly,
                   <tr key={t.id} style={{ borderBottom: '1px solid #1f2937' }}>
                     <td style={{ padding: '0.4rem 0.6rem', color: '#94a3b8', whiteSpace: 'nowrap' }}>
                       {new Date(t.date).toLocaleDateString('es-ES', { day:'2-digit', month:'2-digit', year:'2-digit', hour:'2-digit', minute:'2-digit' })}
+                    </td>
+                    <td style={{ padding: '0.4rem 0.6rem', color: t.externalExecutedAt ? '#94a3b8' : '#fbbf24', whiteSpace: 'nowrap' }}>
+                      {t.externalExecutedAt
+                        ? new Date(t.externalExecutedAt).toLocaleString('es-ES', { day:'2-digit', month:'2-digit', year:'2-digit', hour:'2-digit', minute:'2-digit' })
+                        : 'LEGACY · sin dato'}
                     </td>
                     <td style={{ padding: '0.4rem 0.6rem', fontWeight: 600, color: '#e2e8f0' }}>{t.ticker}</td>
                     <td style={{ padding: '0.4rem 0.6rem', textAlign: 'center' }}>
@@ -5971,6 +5912,9 @@ soxRsiWeekly,
                       {t.regime}
                     </td>
                     <td style={{ padding: '0.4rem 0.6rem', fontSize: '0.72rem', color: '#475569' }}>{t.source}</td>
+                    <td style={{ padding: '0.4rem 0.6rem', fontSize: '0.68rem', color: t.lifecycle ? '#4ade80' : '#fbbf24' }}>
+                      {t.lifecycle ? `${t.lifecycle} · ${t.proposalOrigin ?? '—'}` : 'LEGACY · sin autorización verificable'}
+                    </td>
                   </tr>
                 ))}
               </tbody>

@@ -119,7 +119,20 @@
 //   y el bloque SmartDCA se muestra también con despliegue €0 con banda
 //   "Despliegue €0 — motivo" (antes se ocultaba justo cuando hacía falta).
 //   No toca el camino de backtest → fingerprint canónico sin cambios.
-export const ENGINE_VERSION = "v5.4.6"; // OLYMPUS CORE v1.0 intacto (perfil opt-in, enabled:false).
+export const ENGINE_VERSION = "v5.5.0"; // FIX-STACK-FLOOR + FIX-DEDUP-SYSTEMIC + FIX-DD-SINGLE-SOURCE (22-Nov-2026). OLYMPUS CORE v1.0 intacto (opt-in, enabled:false).
+// CHANGELOG
+//   v5.5.0 (22-Nov-2026) — correcciones de fidelidad de riesgo, sin nuevas señales:
+//     · FIX-DEDUP-SYSTEMIC: eliminada la banda SYSTEMIC_STRESS de tailRisk
+//       (VIX>35 & spread>3.5) por duplicar exactamente los umbrales de CEWS y el
+//       override de régimen (regla «una señal, una capa», AGENTS.md).
+//     · FIX-STACK-FLOOR: DEFENSIVE_STACK_CONFIG.SLOW_FLOOR acota la reducción
+//       acumulada de las capas lentas (0.60 EXPANSION / 0.25 CONTRACTION /
+//       0.10 CRISIS). Las capas rápidas (Kill Switch, crisis sistémica,
+//       correlation panic) no tienen suelo.
+//     · FIX-DD-SINGLE-SOURCE: el monitor en vivo usa el contrato canónico de
+//       drawdown (src/core/risk/drawdown.ts) y el mismo HWM persistido.
+//   v5.4.6 — baseline congelado de los preregistros Fase 2C / 3A.
+
 
 // ── Estado del overlay Trend Gate del Core (serializable, determinista) ──
 // Persistido entre rebalanceos por el caller (backtest/dashboard).
@@ -196,7 +209,7 @@ import { computeDCADecision, type PortfolioRegime } from "../dca/dcaEngine";
 import { computeMetaIntelligence, loadPredictionHistory } from "../risk/metaIntelligence";
 // detectCycleTops removed — auto-detect fallback eliminated (FIX-AUDIT-TRANSVERSAL-R3 #2).
 // cycleTopSignals from dashboard is the single source of truth.
-import { VOLATILITY_CONFIG, ERP_CONFIG, CORRELATION_PANIC_CONFIG, ABSOLUTE_TREND_GATE, BREADTH_RISK_POLICY, CORE_SIGNAL_WEIGHTS, ALPHA_BOOST_CONFIG, BTC_CAPS_BY_REGIME, getFactorWeightsByRegime, REGIME_TILT, OLYMPUS_CORE } from "../config/engineConfig";
+import { VOLATILITY_CONFIG, ERP_CONFIG, CORRELATION_PANIC_CONFIG, ABSOLUTE_TREND_GATE, BREADTH_RISK_POLICY, CORE_SIGNAL_WEIGHTS, ALPHA_BOOST_CONFIG, BTC_CAPS_BY_REGIME, getFactorWeightsByRegime, REGIME_TILT, OLYMPUS_CORE, DEFENSIVE_STACK_CONFIG } from "../config/engineConfig";
 import {
   evaluateInstitutionalBreadth,
   resolveInstitutionalBreadthConfig,
@@ -1254,6 +1267,12 @@ export function runOlympusEngine(input: OlympusEngineInput): EngineOutput {
   // del vol target, para que no pueda ser anulada por un multiplicador > 1.
   // CORE v1.0 mantiene su comportamiento preregistrado (vol target OFF = 1.0).
   const regimeAppliedPenalty = coreMode ? 1.0 : adjustedRegimePenalty;
+  // FIX-STACK-FLOOR (22-Nov-2026): suelo de las capas LENTAS.
+  // Ver DEFENSIVE_STACK_CONFIG en engineConfig.ts. En coreMode es 0, así que el
+  // perfil CORE preregistrado queda bit-idéntico.
+  const slowFloor = coreMode
+    ? 0
+    : (DEFENSIVE_STACK_CONFIG.SLOW_FLOOR[masterRegime.regime] ?? DEFENSIVE_STACK_CONFIG.SLOW_FLOOR_DEFAULT);
   const totalInvested_raw = Math.max(
     0.05,
     Math.min(1.0, volTarget.multiplier * tailRisk.overlay * regimeAppliedPenalty),
@@ -1336,7 +1355,22 @@ export function runOlympusEngine(input: OlympusEngineInput): EngineOutput {
   const breadthEffectiveSource = institutionalBreadthShadowApplied
     ? absTrendGate.active ? 'legacy_and_institutional_shadow' as const : 'institutional_shadow' as const
     : 'legacy' as const;
-  const totalInvested_afterGate = totalInvested_alpha * breadthEffectiveMultiplier;
+  // FIX-STACK-FLOOR (22-Nov-2026): el producto habitual (vol target × régimen ×
+  // gates de tendencia/breadth × tail risk) no puede caer por debajo del suelo
+  // de capas lentas escalado por el tail risk. El tail risk multiplica TAMBIÉN
+  // al suelo: el Kill Switch por drawdown real y la crisis sistémica disfuncional
+  // siguen recortando sin restricción. Un stop-loss no se suaviza por escala.
+  // Caso real: 0.63 × 0.706 × 0.40 = 0.178 → el suelo de CONTRACTION (0.25)
+  // evita que el motor liquide el 72% de la cartera en extreme fear.
+  const totalInvested_afterGate = Math.max(
+    0.05,
+    Math.min(1.0,
+      Math.max(
+        totalInvested_alpha * breadthEffectiveMultiplier,
+        slowFloor * tailRisk.overlay,
+      ),
+    ),
+  );
 
   // ================================================================
   // 📉 CAPA 8c: ERP TRIGGER — Equity-Only Cap (FIX-ERP-EQUITY)

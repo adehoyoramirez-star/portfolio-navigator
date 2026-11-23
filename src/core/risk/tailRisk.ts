@@ -114,12 +114,15 @@ export function computeTailRiskOverlay(input: TailRiskInput): TailRiskOutput {
   let systemicCrisisOverlay = 1.0;
   let systemicReason = '';
   const sc = CEWS_CONFIG.SYSTEMIC_CRISIS;
+  // FIX-DEDUP-SYSTEMIC (22-Nov-2026): se elimina la banda SYSTEMIC_STRESS
+  // (VIX>35 & spread>3.5). Sus umbrales eran idénticos a CEWS_CONFIG.THRESHOLDS
+  // (vixCluster.danger 35 / creditSpread.danger 3.5) y al override de régimen,
+  // así que el mismo VIX y el mismo spread recortaban exposición dos veces
+  // (×0.45 aquí y ×0.706 en la penalización de régimen). Ver AGENTS.md
+  // SIGNAL_REGISTRY. Quedan los gates no solapados: DISFUNCTIONAL y ELEVATED.
   if (vix > sc.DISFUNCTIONAL.vix && creditSpread > sc.DISFUNCTIONAL.creditSpread) {
     systemicCrisisOverlay = sc.DISFUNCTIONAL.overlay;
     systemicReason = `VIX ${vix.toFixed(0)} + Spread ${creditSpread.toFixed(1)}% — mercado disfuncional`;
-  } else if (vix > sc.SYSTEMIC_STRESS.vix && creditSpread > sc.SYSTEMIC_STRESS.creditSpread) {
-    systemicCrisisOverlay = sc.SYSTEMIC_STRESS.overlay;
-    systemicReason = `VIX ${vix.toFixed(0)} + Spread ${creditSpread.toFixed(1)}% — stress sistémico`;
   } else if (vix > sc.ELEVATED.vix && stressScore >= sc.ELEVATED.stressScore) {
     systemicCrisisOverlay = sc.ELEVATED.overlay;
     systemicReason = `VIX ${vix.toFixed(0)} + Stress ${stressScore}/9 — presión elevada`;

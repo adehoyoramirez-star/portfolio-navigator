@@ -49,6 +49,13 @@ interface YahooResponse {
 export interface MarketData {
   // Precios actuales por ticker
   prices: Record<string, number>;
+  /** Trazabilidad por activo para autorización; ausencia = no autorizable. */
+  priceMetadata: Record<string, {
+    asOf: string | null;
+    enteredAt: string | null;
+    provenance: "YAHOO" | "USER_MANUAL" | "SIMULATED";
+    freshnessConfirmed: boolean;
+  }>;
   // Macro
   vix: number;
   tnx: number;   // bono 10y USA %
@@ -626,10 +633,18 @@ export async function fetchRealMarketData(): Promise<{ marketData: MarketData; f
   // añadido al portfolio (ej: BAYN.DE) reciba su precio real aunque no esté
   // en ASSETS todavía, y que el dashboard nunca caiga al fallback estático.
   const prices: Record<string, number> = {};
+  const priceMetadata: MarketData["priceMetadata"] = {};
   // Primero: todos los tickers conocidos de ASSETS
   for (const ticker of ASSETS) {
     const d = yfData[ticker];
     prices[ticker] = d?.currentPrice ?? 0;
+    const ts = d?.timestamps?.[d.timestamps.length - 1];
+    priceMetadata[ticker] = {
+      asOf: Number.isFinite(ts) && (ts ?? 0) > 0 ? new Date((ts as number) * 1000).toISOString() : null,
+      enteredAt: d && Number.isFinite(d.currentPrice) && d.currentPrice > 0 ? new Date().toISOString() : null,
+      provenance: d && Number.isFinite(d.currentPrice) && d.currentPrice > 0 ? "YAHOO" : "SIMULATED",
+      freshnessConfirmed: Boolean(d && Number.isFinite(d.currentPrice) && d.currentPrice > 0 && Number.isFinite(ts) && (ts ?? 0) > 0),
+    };
   }
   // Segundo: cualquier ticker adicional que Yahoo devuelva (ej: BAYN.DE)
   // Esto actúa como red de seguridad para activos añadidos al portfolio
@@ -637,6 +652,14 @@ export async function fetchRealMarketData(): Promise<{ marketData: MarketData; f
   for (const ticker of Object.keys(yfData)) {
     if (!(ticker in prices) && yfData[ticker]?.currentPrice) {
       prices[ticker] = yfData[ticker].currentPrice;
+      const d = yfData[ticker];
+      const ts = d?.timestamps?.[d.timestamps.length - 1];
+      priceMetadata[ticker] = {
+        asOf: Number.isFinite(ts) && (ts ?? 0) > 0 ? new Date((ts as number) * 1000).toISOString() : null,
+        enteredAt: Number.isFinite(d?.currentPrice) && (d?.currentPrice ?? 0) > 0 ? new Date().toISOString() : null,
+        provenance: Number.isFinite(d?.currentPrice) && (d?.currentPrice ?? 0) > 0 ? "YAHOO" : "SIMULATED",
+        freshnessConfirmed: Boolean(Number.isFinite(d?.currentPrice) && (d?.currentPrice ?? 0) > 0 && Number.isFinite(ts) && (ts ?? 0) > 0),
+      };
     }
   }
   // Tercero: OVERRIDE MANUAL — si el usuario fijó un precio a mano
@@ -646,6 +669,13 @@ export async function fetchRealMarketData(): Promise<{ marketData: MarketData; f
     const manualPrice = getManualPrice(ticker);
     if (manualPrice !== undefined && manualPrice > 0) {
       prices[ticker] = manualPrice;
+      const entry = manualPrices[ticker];
+      priceMetadata[ticker] = {
+        asOf: typeof entry.asOf === "string" ? entry.asOf : null,
+        enteredAt: typeof entry.setAt === "string" ? entry.setAt : null,
+        provenance: "USER_MANUAL",
+        freshnessConfirmed: entry.freshnessConfirmed === true,
+      };
     }
   }
 
@@ -1034,6 +1064,7 @@ export async function fetchRealMarketData(): Promise<{ marketData: MarketData; f
   return {
     marketData: {
       prices,
+      priceMetadata,
       vix: vixPrice,
       tnx: tnxPrice,
       irx: irxPrice,

@@ -13,12 +13,19 @@
 //   getManualPrices(); // ver todos los overrides activos
 // ===============================================
 
+import { safeSetItem } from "@/core/persistence/storageHygiene";
+
 const STORAGE_KEY = "olympus_manual_prices";
 
 export interface ManualPriceEntry {
   ticker: string;
   price: number;
   setAt: string; // ISO date
+  /** Fecha de mercado declarada por el usuario; no se deriva de setAt. */
+  asOf?: string;
+  /** Confirmación explícita de vigencia para autorización operativa. */
+  freshnessConfirmed?: boolean;
+  provenance?: "USER_MANUAL";
   note?: string;
 }
 
@@ -37,18 +44,22 @@ export function loadManualPrices(): Record<string, ManualPriceEntry> {
 export function saveManualPrice(
   ticker: string,
   price: number,
-  note?: string
+  note?: string,
+  metadata?: { asOf: string; freshnessConfirmed: boolean },
 ): void {
   const all = loadManualPrices();
   all[ticker] = {
     ticker,
     price,
     setAt: new Date().toISOString(),
+    asOf: metadata?.asOf,
+    freshnessConfirmed: metadata?.freshnessConfirmed ?? false,
+    provenance: "USER_MANUAL",
     note,
   };
-  try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(all));
-  } catch {
+  // FIX-QUOTA-01: un precio manual perdido deja al motor optimizando con un
+  // precio distinto al real. safeSetItem libera espacio y reintenta una vez.
+  if (!safeSetItem(STORAGE_KEY, JSON.stringify(all))) {
     console.warn("[ManualPrices] localStorage lleno — no se guardó", ticker);
   }
 }
@@ -56,11 +67,7 @@ export function saveManualPrice(
 export function resetManualPrice(ticker: string): void {
   const all = loadManualPrices();
   delete all[ticker];
-  try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(all));
-  } catch {
-    /* ignore */
-  }
+  safeSetItem(STORAGE_KEY, JSON.stringify(all));
 }
 
 export function resetAllManualPrices(): void {
