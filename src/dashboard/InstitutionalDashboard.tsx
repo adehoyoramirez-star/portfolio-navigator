@@ -43,7 +43,7 @@ import { portfolio as initialPortfolio, Asset, Portfolio } from "@/core/types/po
 import { calculateCorrelationMatrix, sortinoRatioReal, betaVsBenchmark, jensenAlpha } from "@/core/data/portfolioMetrics";
 import { computeRealizedReturns, recordCurrentPositions, loadPositionHistory } from "@/core/data/positionHistory";
 import { calculateRSI, calculateZScore } from "@/core/data/indicators";
-import { runOlympusEngine, AssetInput } from "@/core/engine/olympusV3";
+import { runOlympusEngine, AssetInput, ENGINE_VERSION } from "@/core/engine/olympusV3";
 import { useOrderExecutionWorkflow, type PortfolioCash, type TradeRecord } from "@/core/execution/useOrderExecutionWorkflow";
 import { OrderExecutionDialog, RebalanceProposalButton, SmartDcaProposalButton } from "@/dashboard/OrderExecutionFlow";
 import { computeUnifiedDrawdown, reconcileHighWaterMark, updateHighWaterMark, adjustHighWaterMarkForCashFlow } from "@/core/risk/drawdown";
@@ -174,15 +174,20 @@ const COLORS = ["#10b981", "#3b82f6", "#f59e0b", "#ef4444", "#8b5cf6", "#ec4899"
 // Σtarget del último rebalanceo ejecutado.
 const DERISK_BASELINE_KEY = "olympus_derisk_baseline";
 
-type DeriskBaseline = { targetPct: number; ts: number };
+type DeriskBaseline = { targetPct: number; ts: number; engineVersion: string };
 
 function readDeriskBaseline(): DeriskBaseline | null {
   try {
     const parsed: unknown = JSON.parse(localStorage.getItem(DERISK_BASELINE_KEY) ?? "null");
     if (!parsed || typeof parsed !== "object") return null;
-    const { targetPct, ts } = parsed as Partial<DeriskBaseline>;
+    const { targetPct, ts, engineVersion } = parsed as Partial<DeriskBaseline>;
     if (typeof targetPct !== "number" || !Number.isFinite(targetPct) || targetPct <= 0) return null;
-    return { targetPct, ts: typeof ts === "number" ? ts : Date.now() };
+    // FIX-DERISK-PROVENANCE (Nov-2026): una referencia sin versión de motor no es
+    // comparable — otra config de overlays produce otro Σtarget. Se descarta y se
+    // vuelve a sembrar con la versión actual: mejor quedarse sin aviso un ciclo
+    // que ordenar vender por un cambio de código, no por una decisión del motor.
+    if (typeof engineVersion !== "string" || engineVersion.length === 0) return null;
+    return { targetPct, ts: typeof ts === "number" ? ts : Date.now(), engineVersion };
   } catch { return null; }
 }
 
@@ -2120,16 +2125,20 @@ soxRsiWeekly,
     return totalTarget(targets);
   }, [engineResult, portfolio.assets, olympusPct]);
 
-  // Primera observación: sin referencia el detector no puede (ni debe) disparar.
+  // Primera observación (o cambio de versión del motor): sin referencia
+  // comparable el detector no puede (ni debe) disparar. Se exige `pricesReady`
+  // para no sembrar Σtarget con un motor que aún corre con precios de relleno.
   useEffect(() => {
-    if (deriskBaseline || currentTotalTarget <= 0) return;
-    const baseline: DeriskBaseline = { targetPct: currentTotalTarget, ts: Date.now() };
+    if (!pricesReady || currentTotalTarget <= 0) return;
+    if (deriskBaseline && deriskBaseline.engineVersion === ENGINE_VERSION) return;
+    const baseline: DeriskBaseline = { targetPct: currentTotalTarget, ts: Date.now(), engineVersion: ENGINE_VERSION };
     writeDeriskBaseline(baseline);
     setDeriskBaseline(baseline);
-  }, [deriskBaseline, currentTotalTarget]);
+  }, [pricesReady, deriskBaseline, currentTotalTarget]);
 
   const deriskEvent = useMemo(() => {
-    if (!deriskBaseline || currentTotalTarget <= 0) return null;
+    if (!pricesReady || !deriskBaseline || currentTotalTarget <= 0) return null;
+    if (deriskBaseline.engineVersion !== ENGINE_VERSION) return null;
     if (!detectDeRiskEvent(deriskBaseline.targetPct, currentTotalTarget)) return null;
     return {
       prevPct: deriskBaseline.targetPct,
@@ -2137,12 +2146,12 @@ soxRsiWeekly,
       deltaPp: (deriskBaseline.targetPct - currentTotalTarget) * 100,
       sinceTs: deriskBaseline.ts,
     };
-  }, [deriskBaseline, currentTotalTarget]);
+  }, [pricesReady, deriskBaseline, currentTotalTarget]);
 
   // «He rebalanceado»: reinicia la referencia al Σtarget actual.
   const acknowledgeDerisk = useCallback(() => {
     if (currentTotalTarget <= 0) return;
-    const baseline: DeriskBaseline = { targetPct: currentTotalTarget, ts: Date.now() };
+    const baseline: DeriskBaseline = { targetPct: currentTotalTarget, ts: Date.now(), engineVersion: ENGINE_VERSION };
     writeDeriskBaseline(baseline);
     setDeriskBaseline(baseline);
     markRebalanceExecuted();
@@ -2254,7 +2263,7 @@ soxRsiWeekly,
     onRebalanceFill: () => {
       markRebalanceExecuted();
       if (currentTotalTarget > 0) {
-        const baseline: DeriskBaseline = { targetPct: currentTotalTarget, ts: Date.now() };
+        const baseline: DeriskBaseline = { targetPct: currentTotalTarget, ts: Date.now(), engineVersion: ENGINE_VERSION };
         writeDeriskBaseline(baseline);
         setDeriskBaseline(baseline);
       }
