@@ -128,6 +128,8 @@ Una variable macro puede aparecer en MÁXIMO DOS capas del pipeline SI Y SOLO SI
 
 - **Pérdida de granularidad del uranio (ratio Spot/LT):** Cuando se clampeó allocationMultiplier a [0,1] (FIX-AUDIT-URANIO-CLAMP), el boost por ratio Spot/LT bajo (1.40→1.0, 1.20→1.0) perdió toda expresión específica en el motor. La señal más fuerte del detector original —ratio <0.70 = ventana de acumulación agresiva, +100-300% históricamente— ahora es indistinguible de ratio=1.0. Si se quiere recuperar esa granularidad, iría como un multiplicador ortogonal al régimen (similar a dxy spot vs dxyTrend), no dentro de topSignals. La pérdida es consciente, no un bug.
 
+- **P3 — Override manual de precio usado como precio de hoy (dic-2026, abierto):** `getManualPrice()` (`src/lib/manualPrices.ts`) devuelve el precio si `price > 0`, sin comprobar `asOf` ni `freshnessConfirmed`. `marketData.ts` (~L667-682) lo aplica con `provenance: "USER_MANUAL"` y ese valor entra en NAV, pesos, rebalanceo y DCA como si fuera actual. Caso real 12-dic-2026: WLG (0P00000WLG.F) con override de 62,7604 € del 10-dic → 43,51 acc. × 62,76 = 2.730,71 € contabilizados como valor de hoy. Consecuencia: el NAV y todos los pesos que dependen de él pueden estar desfasados 1-2 días (los fondos publican NAV con retraso). Mientras no se corrija (exigir `asOf` + confirmación y marcar stale), no usar el NAV del motor como cifra exacta para ejecutar. No se corrige `DEFAULT_POSITIONS` a mano: la cartera debe venir del estado exportado o de ejecuciones confirmadas.
+
 ---
 
 ### 🔖 SIGNAL_REGISTRY — fuente de verdad de qué variable entra en qué capa
