@@ -51,3 +51,9 @@ Heatmap Regression/__pycache__/
 paper_trading_log.csv
 paper_trading_summary.json
 monitor_report.json
+
+# ── AUDITORÍA OLYMPUS (dic-2026): estado real exportado del navegador ──
+# Contiene cartera real, coste medio, caja y HWM. NUNCA debe versionarse.
+audit_state.json
+*.audit_state.json
+audit_prices.json
