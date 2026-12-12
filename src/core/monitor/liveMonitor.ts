@@ -18,7 +18,8 @@
 
 import { DEFAULT_POSITIONS, RISK_FREE_RATE_DAILY } from '../../lib/constants';
 import { fetchRealMarketData } from '../../lib/marketData';
-import { computeUnifiedDrawdown, adjustHighWaterMarkForCashFlow, HWM_STORAGE_KEY } from '../risk/drawdown';
+import { computeUnifiedDrawdown, adjustHighWaterMarkForCashFlow, reconcileHighWaterMark, HWM_STORAGE_KEY } from '../risk/drawdown';
+import { loadObservedTotals } from '../risk/hwmReconcile';
 
 // ── HWM COMPARTIDO CON EL DASHBOARD ──────────────────────────
 // FIX-DD-SINGLE-SOURCE (22-Nov-2026): este monitor arrancaba con un pico fijo
@@ -110,6 +111,26 @@ export interface LiveAlert {
   suggestedAction?: string;
 }
 
+/**
+ * Trazabilidad del pico (dic-2026). La reconciliación NO se aplica al
+ * drawdown: se muestra al lado del valor crudo para que el operador decida.
+ * Un HWM «reconciliado» a la baja reduce el drawdown mostrado; aplicarlo en
+ * silencio ocultaría riesgo. Ver P5 de la auditoría.
+ */
+export interface HwmProvenance {
+  /** HWM persistido tal cual (olympus_hwm_v2). */
+  raw: number;
+  /** Lo que devolvería reconcileHighWaterMark. Solo informativo. */
+  reconciled: number;
+  action: "unchanged" | "initialized" | "raised" | "phantom_corrected" | "unknown";
+  reason: string;
+  /** Mayor NAV visto en los snapshots diarios. */
+  observedPeak: number;
+  /** true = el drawdown usa `raw`; la reconciliación no se ha aplicado. */
+  informationalOnly: true;
+  source: string;
+}
+
 export interface LiveMonitorState {
   positions: LivePosition[];
   totalEquity: number;
@@ -121,6 +142,8 @@ export interface LiveMonitorState {
 
   rolling: RollingMetrics;
   drawdown: DrawdownState;
+  /** Pico crudo vs reconciliado, con origen. No altera `drawdown`. */
+  hwmProvenance: HwmProvenance | null;
 
   equityCurve: { timestamp: number; equity: number }[];
   dailyReturns: number[];
@@ -192,6 +215,7 @@ function buildInitialState(): LiveMonitorState {
       troughEquity: initialEquity, maxDrawdown: 0,
       drawdownDays: 0, recoveryTarget: initialEquity,
     },
+    hwmProvenance: null,
     equityCurve: [{ timestamp: Date.now(), equity: initialEquity }],
     dailyReturns: [],
     dcaOpportunities: [],
@@ -777,10 +801,27 @@ export class OlympusLiveMonitor {
     let equityCurve = this.state.equityCurve;
     let dailyReturns = this.state.dailyReturns;
     let alerts = this.state.alerts;
+    let hwmProvenance = this.state.hwmProvenance;
     if (firstSync) {
       // El pico NO se inventa: si el dashboard ya persistió un HWM válido, ése
       // es la referencia. Sin HWM previo, baseline = NAV actual (DD = 0).
-      const baseline = Math.max(equity, loadSharedHwm());
+      const rawHwm = loadSharedHwm();
+      const baseline = Math.max(equity, rawHwm);
+      // Diagnóstico del pico: se calcula y se muestra, NO se aplica.
+      const reconciledHwm = reconcileHighWaterMark({
+        storedHwm: rawHwm,
+        currentTotal: equity,
+        observedTotals: loadObservedTotals(),
+      });
+      hwmProvenance = {
+        raw: rawHwm,
+        reconciled: reconciledHwm.hwm,
+        action: reconciledHwm.action,
+        reason: reconciledHwm.reason,
+        observedPeak: reconciledHwm.observedPeak,
+        informationalOnly: true,
+        source: "localStorage:olympus_hwm_v2",
+      };
       const dd = Math.abs(computeUnifiedDrawdown({ currentTotal: equity, hwm: baseline }));
       drawdown = {
         currentDrawdown: dd, peakEquity: baseline, troughEquity: equity,
@@ -797,6 +838,7 @@ export class OlympusLiveMonitor {
       totalEquity: equity,
       totalUnrealizedPnL: positions.reduce((s, p) => s + p.unrealizedPnL, 0),
       drawdown: firstSync ? drawdown : this.computeDrawdown(equity),
+      hwmProvenance,
       equityCurve,
       dailyReturns,
       alerts,

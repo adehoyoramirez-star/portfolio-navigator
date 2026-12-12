@@ -118,6 +118,7 @@ export default function RealTimeMonitorPanel({
   const positions = monitorState?.positions ?? [];
   const totalEquity = monitorState?.totalEquity ?? totalPortfolioValue;
   const drawdown = monitorState?.drawdown;
+  const hwmProvenance = monitorState?.hwmProvenance ?? null;
   // FIX-DD-REAL (Nov-2026): métrica independiente del HWM. No usa pico ni
   // historial de flujos: patrimonio contra capital aportado.
   const realDd = computeRealDrawdown({ currentTotal: totalEquity, netContributions });
@@ -229,6 +230,22 @@ export default function RealTimeMonitorPanel({
       {/* Body */}
       {expanded && (
         <div style={{ padding: "10px 14px" }}>
+          {/* PICO: crudo vs reconciliado (informativo, no altera el drawdown) */}
+          {hwmProvenance && hwmProvenance.raw > 0 && (
+            <div style={{
+              fontSize: "0.62rem", color: "#64748b", lineHeight: 1.35,
+              marginBottom: 8, padding: "4px 6px", background: "#0f172a", borderRadius: 4,
+            }}>
+              <span style={{ color: "#94a3b8" }}>Pico usado: </span>
+              {fmtEUR(hwmProvenance.raw)} <span style={{ color: "#475569" }}>({hwmProvenance.source})</span>
+              {" · "}
+              <span style={{ color: "#94a3b8" }}>reconciliado: </span>
+              {fmtEUR(hwmProvenance.reconciled)}
+              <span style={{ color: "#475569" }}> ({hwmProvenance.action}; máx. observado {fmtEUR(hwmProvenance.observedPeak)})</span>
+              {" · solo informativo, el drawdown usa el crudo"}
+            </div>
+          )}
+
           {/* Metrics grid */}
           <div style={{
             display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(130px, 1fr))",
