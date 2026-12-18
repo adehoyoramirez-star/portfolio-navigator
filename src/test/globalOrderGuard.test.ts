@@ -73,7 +73,7 @@ function fixture(): { intent: OrderIntent; state: GlobalRiskState } {
   };
 }
 
-const context = { now, maxQuoteAgeMs: 60_000 } as const;
+const context = { now, maxQuoteAgeMs: 60_000, executionEnabled: true } as const;
 const policy: GlobalRiskPolicy = {
   version: "risk-v1",
   effectiveAt: now,

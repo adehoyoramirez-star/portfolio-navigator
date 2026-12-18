@@ -45,6 +45,7 @@ import { computeRealizedReturns, recordCurrentPositions, loadPositionHistory } f
 import { calculateRSI, calculateZScore } from "@/core/data/indicators";
 import { runOlympusEngine, AssetInput, ENGINE_VERSION } from "@/core/engine/olympusV3";
 import { useOrderExecutionWorkflow, type PortfolioCash, type TradeRecord } from "@/core/execution/useOrderExecutionWorkflow";
+import { ensureGlobalRiskPolicy } from "@/core/execution/globalRiskPolicy";
 import { OrderExecutionDialog, RebalanceProposalButton, SmartDcaProposalButton } from "@/dashboard/OrderExecutionFlow";
 import { computeUnifiedDrawdown, reconcileHighWaterMark, updateHighWaterMark, adjustHighWaterMarkForCashFlow } from "@/core/risk/drawdown";
 // FIX-DD-SINGLE-SOURCE (Nov-2026): el monitor en vivo debe ver los flujos
@@ -929,6 +930,8 @@ const formatCurrency = (value: number): string => {
       if (savedMacro.vvsmPERatio !== undefined) setVvsmPERatio(savedMacro.vvsmPERatio);
       if (savedMacro.goldCbPurchases !== undefined) setGoldCbPurchases(savedMacro.goldCbPurchases);
     }
+    // Política global de riesgo: sin ella el guard rechaza toda orden.
+    ensureGlobalRiskPolicy();
     refreshMarketData();
   }, []);
 
@@ -1002,6 +1005,16 @@ const formatCurrency = (value: number): string => {
   const totalReturnPct = totalNetContributions != null && totalNetContributions > 0
     ? (totalReturnAmount / totalNetContributions) * 100
     : totalUnrealizedPct;
+
+  // FIX-RETURN-GAP (Nov-2026): «Retorno total del patrimonio» = patrimonio − aportado, y el
+  // patrimonio solo contiene posiciones + caja + defensiva. Cualquier euro aportado que ya no
+  // esté en esas tres bolsas (retirada sin registrar, defensiva vaciada) se presentaba como
+  // pérdida de mercado, sin aviso. Identidad que se usa para desglosarlo:
+  //   retorno total = resultado latente (valor − coste) + (capital localizado − aportado)
+  const accountedCapital = totalCostBasis + cashReserve + defensiveLiquidity;
+  const contributionGap = totalNetContributions != null && totalNetContributions > 0
+    ? totalNetContributions - accountedCapital
+    : 0;
 
   const availableCash = cashReserve;
 
@@ -5767,7 +5780,7 @@ soxRsiWeekly,
                 {totalReturnAmount >= 0 ? "+" : ""}{formatCurrency(totalReturnAmount)} ({totalReturnPct.toFixed(1)}%)
               </div>
               <div style={{ fontSize: "0.6rem", color: "#64748b", display: "flex", alignItems: "center", gap: 4, marginTop: 2, flexWrap: "wrap" }}>
-                <span>Aportado</span>
+{Math.abs(contributionGap) > 1 && (<div style={{ flexBasis: "100%", fontSize: "0.6rem", color: "#f59e0b", lineHeight: 1.25 }} title={`El retorno total resta todo lo aportado. Solo ${formatCurrency(totalUnrealizedGain)} es resultado de mercado (valor − coste); el resto es capital que hoy no está en posiciones a coste, caja del broker ni liquidez defensiva. Si ese dinero salió del broker, baja «Aportado» a lo realmente aportado; si sigue siendo tuyo, vuelve a registrarlo.`}>{contributionGap > 0 ? `⚠️ ${formatCurrency(contributionGap)} aportados no están en cartera, caja ni defensiva` : `⚠️ cartera, caja y defensiva superan en ${formatCurrency(-contributionGap)} lo declarado como aportado`}</div>)}<span>Aportado</span>
                 <input
                   type="number"
                   value={totalNetContributions ?? ''}

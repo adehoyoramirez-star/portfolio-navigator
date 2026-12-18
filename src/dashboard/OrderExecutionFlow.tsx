@@ -85,6 +85,8 @@ export function OrderExecutionDialog({
   const authorized = decision?.authorized === true;
   const canReportFill = authorized && workflow.externalExecutionReported;
   const estimatedFillTotal = workflow.execPrice * workflow.execShares;
+  // FASE 0: propuesta en modo auditoría cuando la ejecución está congelada.
+  const frozen = !workflow.executionEnabled;
 
   return (
     <div style={{
@@ -93,8 +95,17 @@ export function OrderExecutionDialog({
     }}>
       <div style={{ background: "#1e293b", borderRadius: 12, padding: 28, width: 560, maxWidth: "94vw", border: "1px solid #3b82f6" }}>
         <h3 style={{ color: "#60a5fa", marginBottom: 16, fontSize: "1rem" }}>
-          Propuesta Olympus · {pendingTrade.origin}
+          Propuesta Olympus · {pendingTrade.origin}{frozen ? " · NO EJECUTABLE" : ""}
         </h3>
+        {frozen && (
+          <div role="status" style={{
+            background: "#450a0a", border: "1px solid #dc2626", color: "#fecaca",
+            padding: 10, borderRadius: 6, fontSize: "0.78rem", marginBottom: 12, fontWeight: 600,
+          }}>
+            🔒 Ejecución congelada (EXECUTION_ENABLED = false). La propuesta se calcula y se muestra,
+            pero no es ejecutable y no se registra ningún fill.
+          </div>
+        )}
         <div style={{ color: "#fbbf24", fontSize: "0.78rem", marginBottom: 10 }}>
           Esta propuesta no está ejecutada. La autorización solo permite una ejecución externa; el fill se registra después.
         </div>
@@ -119,9 +130,10 @@ export function OrderExecutionDialog({
             Confirmo expresamente la propuesta ALL_CASH.
           </label>
         )}
-        <button onClick={workflow.authorizePendingTrade} style={{
-          width: "100%", background: "#1d4ed8", color: "white", border: 0,
+        <button onClick={workflow.authorizePendingTrade} disabled={frozen} style={{
+          width: "100%", background: frozen ? "#374151" : "#1d4ed8", color: "white", border: 0,
           borderRadius: 6, padding: 9, marginBottom: 8,
+          cursor: frozen ? "not-allowed" : "pointer",
         }}>
           Validar pretrade con guard global
         </button>
@@ -188,11 +200,11 @@ export function OrderExecutionDialog({
         )}
         <div style={{ display: "flex", gap: 10 }}>
           <button onClick={workflow.confirmTradeExecution}
-            disabled={!authorized || !workflow.externalExecutionReported || !workflow.externalFillExecutedAt
+            disabled={frozen || !authorized || !workflow.externalExecutionReported || !workflow.externalFillExecutedAt
               || !Number.isFinite(Date.parse(workflow.externalFillExecutedAt))
               || Date.parse(workflow.externalFillExecutedAt) > Date.now()
               || workflow.execPrice <= 0 || workflow.execShares <= 0}
-            style={{ flex: 1, background: authorized && workflow.execPrice > 0 && workflow.execShares > 0 ? "#16a34a" : "#374151", color: "white", border: "none", borderRadius: 6, padding: 10, cursor: authorized ? "pointer" : "not-allowed", fontWeight: 700, fontSize: "0.85rem" }}>
+            style={{ flex: 1, background: !frozen && authorized && workflow.execPrice > 0 && workflow.execShares > 0 ? "#16a34a" : "#374151", color: "white", border: "none", borderRadius: 6, padding: 10, cursor: !frozen && authorized ? "pointer" : "not-allowed", fontWeight: 700, fontSize: "0.85rem" }}>
             Registrar fill conciliado
           </button>
           <button onClick={workflow.cancelPendingTrade}

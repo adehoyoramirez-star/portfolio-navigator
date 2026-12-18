@@ -8,6 +8,14 @@ import { OrderExecutionDialog, RebalanceProposalButton, SmartDcaProposalButton }
 import type { EngineOutput } from "@/core/engine/olympusV3";
 import type { MarketData } from "@/lib/marketData";
 
+// FASE 0: el interruptor global está en false. Este archivo prueba la mecánica
+// del guard (autorizaciones, conflictos de versión, límites), así que lo fuerza
+// a true SOLO dentro del test. El congelamiento se prueba en executionFreeze.test.tsx.
+vi.mock("@/core/execution/executionPolicy", () => ({
+  EXECUTION_ENABLED: true,
+  EXECUTION_FROZEN_NOTICE: "test-only",
+}));
+
 const NOW = new Date("2026-11-19T12:00:00.000Z");
 const PORTFOLIO_VERSION = "2026-11-19T11:59:00.000Z";
 const POLICY_KEY = "olympus_global_risk_policy_v1";

@@ -3,6 +3,7 @@ import type { EngineOutput } from "@/core/engine/olympusV3";
 import type { Asset, Portfolio } from "@/core/types/portfolio";
 import { loadPortfolio } from "@/core/persistence/portfolioStorage";
 import type { MarketData } from "@/lib/marketData";
+import { EXECUTION_ENABLED } from "@/core/execution/executionPolicy";
 import {
   authorizeOrderIntent,
   parseGlobalRiskPolicy,
@@ -69,6 +70,8 @@ export interface OrderExecutionWorkflowOptions {
 }
 
 export interface OrderExecutionWorkflow {
+  /** FASE 0: false = propuestas visibles pero no ejecutables. */
+  executionEnabled: boolean;
   pendingTrade: OrderProposal | null;
   execPrice: number;
   execShares: number;
@@ -95,6 +98,8 @@ export interface OrderExecutionWorkflow {
 }
 
 export function useOrderExecutionWorkflow(options: OrderExecutionWorkflowOptions): OrderExecutionWorkflow {
+  // FASE 0: el interruptor global es la única fuente; no hay override por opción.
+  const executionEnabled = EXECUTION_ENABLED;
   const [pendingTrade, setPendingTrade] = useState<OrderProposal | null>(null);
   const [execPrice, setExecPrice] = useState(0);
   const [execShares, setExecShares] = useState(0);
@@ -265,10 +270,13 @@ export function useOrderExecutionWorkflow(options: OrderExecutionWorkflowOptions
     setOrderAuthorization(authorizeOrderIntent(intent, state, policy, {
       now: new Date().toISOString(),
       maxQuoteAgeMs: policy?.maxQuoteAgeMs ?? null,
+      executionEnabled,
     }));
   };
 
   const confirmTradeExecution = () => {
+    // FASE 0: con la ejecución congelada no se registra ningún fill.
+    if (!executionEnabled) return;
     if (!pendingTrade || !orderAuthorization?.authorized || !externalExecutionReported || !externalFillExecutedAt
       || !Number.isFinite(Date.parse(externalFillExecutedAt)) || Date.parse(externalFillExecutedAt) > Date.now()
       || !Number.isFinite(execShares) || !Number.isFinite(execPrice) || execShares <= 0 || execPrice <= 0) return;
@@ -280,6 +288,7 @@ export function useOrderExecutionWorkflow(options: OrderExecutionWorkflowOptions
       now: new Date().toISOString(),
       maxQuoteAgeMs: policy?.maxQuoteAgeMs ?? null,
       expectedPolicyFingerprint: orderAuthorization.policyFingerprint,
+      executionEnabled,
     });
     if (!recheck.authorized) {
       setOrderAuthorization(recheck);
@@ -374,6 +383,7 @@ export function useOrderExecutionWorkflow(options: OrderExecutionWorkflowOptions
   const cancelPendingTrade = () => reset();
 
   return {
+    executionEnabled,
     pendingTrade,
     execPrice,
     execShares,

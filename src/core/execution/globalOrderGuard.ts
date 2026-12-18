@@ -138,6 +138,7 @@ export type GuardRejectionCode =
   | "MOTOR_NOT_READY"
   | "ALL_CASH_CONFIRMATION_REQUIRED"
   | "DUPLICATE_INTENT"
+  | "EXECUTION_DISABLED"
   | "FILL_DOES_NOT_RECONCILE";
 
 export type GlobalOrderGuardDecision =
@@ -189,6 +190,11 @@ export interface OrderDataValidationContext {
   /** Política explícita. null/ausente significa que no puede autorizarse. */
   readonly maxQuoteAgeMs: number | null;
   readonly expectedPolicyFingerprint?: string;
+  /**
+   * FASE 0: interruptor global de ejecución. Fail-closed: solo `true` permite
+   * autorizar. Ausente o `false` produce EXECUTION_DISABLED.
+   */
+  readonly executionEnabled?: boolean;
 }
 
 /**
@@ -342,13 +348,14 @@ export function authorizeOrderIntent(
   policy: GlobalRiskPolicy | null,
   context: OrderDataValidationContext,
 ): GlobalOrderGuardDecision {
-  const errors = new Set<GuardRejectionCode>([
-    ...validateOrderData(intent, state, {
-      ...context,
-      maxQuoteAgeMs: policy?.maxQuoteAgeMs ?? null,
-    }),
-    ...validateBtcAndKillSwitch(intent, state, policy),
-  ]);
+  const errors = new Set<GuardRejectionCode>([]);
+  // FASE 0: sin interruptor explícito en `true`, ninguna orden se autoriza.
+  if (context.executionEnabled !== true) errors.add("EXECUTION_DISABLED");
+  for (const code of validateOrderData(intent, state, {
+    ...context,
+    maxQuoteAgeMs: policy?.maxQuoteAgeMs ?? null,
+  })) errors.add(code);
+  for (const code of validateBtcAndKillSwitch(intent, state, policy)) errors.add(code);
   const notional = intent.shares * intent.price;
 
   if (!policy?.version || !policy.effectiveAt || !Number.isFinite(Date.parse(policy.effectiveAt))) {
