@@ -1,3 +1,5 @@
+> ⚠️ **CADUCADO (28-dic-2026).** Cifras de octubre-2026 no reproducibles con el motor actual (v5.5.0). Referencia vigente: `INFORME_BASELINE_DIC2026.md` y `canonical_baseline.json`.
+
 # INFORME — PERFIL CORE-DEF (CORE + vol target + Kill Switch), OPT-IN (17-oct-2026)
 
 > Criterios **preregistrados** en `PREREGISTRO_CORE_DEF.md` ANTES de modificar `src/` y de la

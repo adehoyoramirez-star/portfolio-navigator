@@ -1,3 +1,5 @@
+> ⚠️ **CADUCADO (28-dic-2026).** Cifras de octubre-2026 no reproducibles con el motor actual (v5.5.0). Referencia vigente: `INFORME_BASELINE_DIC2026.md` y `canonical_baseline.json`.
+
 # INFORME DE VALIDACIÓN — CIERRE PARCIAL (13-oct-2026)
 
 > Resultados **reproducidos ejecutando los harness del repo**, no citados de memoria.
