@@ -10,10 +10,10 @@ Archivo: `scripts/validation/canonical_baseline.json` (generado por `freeze_cano
 
 | Campo | Valor |
 |---|---|
-| Generado | 2026-12-28T11:22:14Z |
+| Generado | 2026-12-28T11:23:51Z |
 | Commit de código | `39893fb` (`fix(validación): una sola densidad de anualización, drawdown contra pico causal y base de estrés reproducible`) |
-| Commit que versiona el JSON | `ba58aee` |
-| `gitCommit` del JSON | `0bb6e8b` (HEAD en el momento de generar; mismo código que `39893fb`) |
+| Commit que versiona el JSON | `e38141d` (tras `ba58aee`, `31eb1b5`) |
+| `gitCommit` del JSON | `31eb1b5` (HEAD limpio en el momento de generar, contiene `39893fb`) |
 | `workingTreeDirty` | `false` (solo archivos versionados; los untracked ajenos van en `untrackedAjenos`) |
 | Dataset | `historical_data_daily_augmented.csv`, 1584 filas, 2022-04-22 → 2026-09-04 |
 | sha256 dataset | `8bebbd9ceba86d6ce7938a9da4b3517799660b9d144100c6ed5f0290af2a99c0` |
@@ -30,8 +30,9 @@ Archivo: `scripts/validation/canonical_baseline.json` (generado por `freeze_cano
 Regímenes: EXPANSION 1321 · CONTRACTION 10 · CRISIS 0. Rebalanceos 64. Costes €656,14.
 
 Verificación: dos corridas consecutivas del generador dan el mismo JSON salvo `generatedAt`
-(y los campos de auditoría `gitCommit`/`workingTreeDirty`). Tras el commit, el hash del dataset,
-la densidad y todas las métricas no cambian.
+(y los campos de auditoría `gitCommit`/`workingTreeDirty`). Tras los commits, el hash del dataset
+(`8bebbd9c…`), la densidad (361,7171) y todas las métricas no cambian; `workingTreeDirty=false
+y `gitCommit` apunta a un commit existente (`31eb1b5`).
 
 ## 2. Anualización y discrepancia interna
 
