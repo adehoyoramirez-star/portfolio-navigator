@@ -5,15 +5,25 @@
 // Ejecutar: npx tsx scripts/validation/canonical.ts
 //
 // Objetivo: una sola definición de configuración (datos, warm-up,
-// lookback, cadencia, costes, universo) y métricas homogéneas para
+// lookback, cadencia, costes, universo) y de métricas homogéneas para
 // FULL / IS / OOS, corrigiendo el warm-up reiniciado de los scripts
 // legacy (que pierden 252 días por tramo).
+//
+// FIX-ANNUALIZATION-SINGLE-SOURCE (dic-2026):
+//   · Observaciones por año derivadas de las fechas reales de la serie
+//     (observationsPerYear), no un divisor fijo 252/365.
+//   · La MISMA densidad se pasa al motor (periodsPerYear) y se usa en el
+//     cross-check. Antes el motor anualizaba con 252 y este script con 365
+//     → la misma corrida imprimía CAGR 15,93% y 24,09%.
+//   · Las métricas núcleo salen de computeMetrics (definición única del
+//     motor). Este script solo añade CVaR, turnover y % de caja.
 // ============================================================
 
 import fs from 'fs';
 import path from 'path';
-import { runBacktest, DailyRecord } from '../../src/core/backtest/backtestEngine';
+import { runBacktest, DailyRecord, computeMetrics } from '../../src/core/backtest/backtestEngine';
 import { ASSETS } from '../../src/lib/constants';
+import { observationsPerYear } from '../../src/lib/stats';
 
 // ── CONFIGURACIÓN CONGELADA (no optimizar) ──────────────────────────────────
 export const CFG = {
@@ -23,7 +33,6 @@ export const CFG = {
   transactionCostBps: 15,   // declarado; ver nota NO-APLICA abajo
   splitRatio: 0.35,
   RF_ANNUAL: 0.04,
-  DAYS_PER_YEAR: 365,       // TRADING_DAYS_PER_YEAR en src/lib/constants.ts
 } as const;
 
 // ── CARGA DE DATOS (idéntica a scripts/run-oos-validation.ts) ───────────────
@@ -75,17 +84,22 @@ const creditSpread = hyg.map((v, i) => {
 });
 const dxyTrend = dxy.map((_, i) => (i < 20 ? 0 : (dxy[i - 20] > 0 ? ((dxy[i] - dxy[i - 20]) / dxy[i - 20]) * 100 : 0)));
 
+// Densidad real de la serie operada (dataset canónico ≈ 362 filas/año).
+const DP_YEAR = observationsPerYear(dates.slice(CFG.lookbackDays));
+
 type Input = {
   closesHistory: Record<string, number[]>;
   macroHistory: Record<string, number[]>;
   lookbackDays: number; rebalanceDays: number;
   initialCapital: number; transactionCostBps: number;
+  periodsPerYear: number;
 };
 
 const baseInput: Input = {
   closesHistory, macroHistory: { vix, yieldSpread, creditSpread, move, dxyTrend, btcVol },
   lookbackDays: CFG.lookbackDays, rebalanceDays: CFG.rebalanceDays,
   initialCapital: CFG.initialCapital, transactionCostBps: CFG.transactionCostBps,
+  periodsPerYear: DP_YEAR,
 };
 
 function sliceInput(s: number, e: number): Input {
@@ -99,6 +113,7 @@ function sliceInput(s: number, e: number): Input {
     },
     lookbackDays: CFG.lookbackDays, rebalanceDays: CFG.rebalanceDays,
     initialCapital: CFG.initialCapital, transactionCostBps: CFG.transactionCostBps,
+    periodsPerYear: DP_YEAR,
   };
 }
 
@@ -111,31 +126,24 @@ interface Metrics {
 
 const mean = (x: number[]) => x.reduce((a, b) => a + b, 0) / Math.max(1, x.length);
 
-function metrics(records: DailyRecord[], first: number): Metrics {
-  // records ya viene recortado; `first` = índice del registro en la serie completa
+function metrics(records: DailyRecord[], first: number, initialValue: number): Metrics {
+  // records ya viene recortado; `first` = índice del registro en la serie completa;
+  // initialValue = patrimonio inmediatamente anterior al primer registro del tramo.
   if (records.length < 2) {
     return { n: records.length, cagr: 0, sharpe: 0, sortino: 0, maxDD: 0, vol: 0,
       cvar95: 0, turnoverAnn: 0, cashPct: 0, rebalances: 0, start: '-', end: '-', finalValue: 0 };
   }
   const vals = records.map(r => r.portfolioValue);
-  const rets: number[] = [];
-  for (let i = 1; i < records.length; i++) rets.push(vals[i] / vals[i - 1] - 1);
 
-  const n = rets.length;
-  const years = n / CFG.DAYS_PER_YEAR;
-  const totalRet = vals[vals.length - 1] / vals[0];
-  const cagr = Math.pow(Math.max(0.0001, totalRet), 1 / Math.max(0.001, years)) - 1;
-  const mu = mean(rets);
-  const sd = Math.sqrt(mean(rets.map(r => (r - mu) ** 2)));
-  const sharpe = sd > 0 ? (mu * CFG.DAYS_PER_YEAR - CFG.RF_ANNUAL) / (sd * Math.sqrt(CFG.DAYS_PER_YEAR)) : 0;
-  const downside = rets.filter(r => r < 0);
-  const dd_ = Math.sqrt(mean(downside.map(r => r * r)));
-  const sortino = dd_ > 0 ? (mu * CFG.DAYS_PER_YEAR - CFG.RF_ANNUAL) / (dd_ * Math.sqrt(CFG.DAYS_PER_YEAR)) : 0;
+  // Misma serie de retornos que usa el motor (DailyRecord.dailyReturn).
+  const rets: number[] = records.map((r, i) =>
+    Number.isFinite(r.dailyReturn) ? (r.dailyReturn as number) : (i > 0 && vals[i - 1] > 0 ? vals[i] / vals[i - 1] - 1 : 0)
+  );
 
-  let peak = vals[0], maxDD = 0;
-  for (const v of vals) { if (v > peak) peak = v; const d = v / peak - 1; if (d < maxDD) maxDD = d; }
+  // Núcleo: definición ÚNICA del motor (CAGR / Sharpe / Sortino / MaxDD / Vol).
+  const core = computeMetrics(rets, initialValue, vals[vals.length - 1], undefined, DP_YEAR);
 
-  // CVaR 95% mensual
+  // CVaR 95% mensual (sobre cierres mensuales de la serie completa)
   const byMonth = new Map<string, number[]>();
   records.forEach((r, i) => {
     const di = first + i;
@@ -156,14 +164,26 @@ function metrics(records: DailyRecord[], first: number): Metrics {
     if (d > 1e-9) { toSum += d; toCount++; }
   }
   const rebalances = toCount;
-  const turnoverAnn = toCount ? (toSum / toCount) * (CFG.DAYS_PER_YEAR / CFG.rebalanceDays) : 0;
+  const turnoverAnn = toCount ? (toSum / toCount) * (DP_YEAR / CFG.rebalanceDays) : 0;
 
   const cashPct = mean(records.map(r => r.cash));
   const di0 = first + CFG.lookbackDays, di1 = first + records.length - 1 + CFG.lookbackDays;
 
-  return { n: records.length, cagr, sharpe, sortino, maxDD, vol: sd * Math.sqrt(CFG.DAYS_PER_YEAR),
-    cvar95, turnoverAnn, cashPct, rebalances, start: dates[di0] ?? '?', end: dates[di1] ?? '?',
-    finalValue: vals[vals.length - 1] };
+  return {
+    n: records.length,
+    cagr: core.cagr,
+    sharpe: core.sharpe,
+    sortino: core.sortino,
+    maxDD: core.maxDrawdown,
+    vol: core.volatility,
+    cvar95,
+    turnoverAnn,
+    cashPct,
+    rebalances,
+    start: dates[di0] ?? '?',
+    end: dates[di1] ?? '?',
+    finalValue: vals[vals.length - 1],
+  };
 }
 
 const pct = (x: number, d = 2) => (x * 100).toFixed(d) + '%';
@@ -188,6 +208,7 @@ console.log('='.repeat(112));
 console.log(`  Datos        : ${minLen} filas | ${dates[0]} -> ${dates[minLen - 1]}`);
 console.log(`  Universo     : ${ASSETS.join(', ')}`);
 console.log(`  Lookback     : ${CFG.lookbackDays} d   Rebalance: ${CFG.rebalanceDays} d   Capital: €${CFG.initialCapital}`);
+console.log(`  Anualización : ${DP_YEAR.toFixed(2)} observaciones/año (derivada de fechas; misma para motor y cross-check)`);
 console.log(`  Costes       : ${CFG.transactionCostBps} bps declarados (NOTA: el motor usa ASSET_COST_PARAMS por activo; el bps global es no-op)`);
 console.log(`  Split IS/OOS : idx ${splitIdx} (${splitDate}) → IS ${(CFG.splitRatio * 100).toFixed(0)}% / OOS ${(100 - CFG.splitRatio * 100).toFixed(0)}%`);
 
@@ -195,11 +216,18 @@ console.log('\n── 0. RUN ÚNICO FULL (fuente de verdad para todo lo demás) 
 const t0 = Date.now();
 const full = runBacktest(baseInput);
 const recs = full.dailyRecords;
-const fullM = metrics(recs, 0);
+const fullM = metrics(recs, 0, CFG.initialCapital);
 console.log(`  Tiempo: ${((Date.now() - t0) / 1000).toFixed(1)}s | registros: ${recs.length} | rebalanceCount: ${full.rebalanceCount}`);
 console.log(`  Métricas del MOTOR  : CAGR ${pct(full.metrics.cagr)} | Sharpe ${full.metrics.sharpe.toFixed(3)} | Sortino ${full.metrics.sortino.toFixed(3)} | MaxDD ${pct(full.metrics.maxDrawdown, 1)} | Vol ${pct(full.metrics.volatility, 1)}`);
+console.log(`  Cross-check propio  : CAGR ${pct(fullM.cagr)} | Sharpe ${fullM.sharpe.toFixed(3)} | Sortino ${fullM.sortino.toFixed(3)} | MaxDD ${pct(fullM.maxDD, 1)}  (debe coincidir)`);
+const tol = 1e-9;
+const sameMetrics =
+  Math.abs(full.metrics.cagr - fullM.cagr) < tol &&
+  Math.abs(full.metrics.sharpe - fullM.sharpe) < tol &&
+  Math.abs(full.metrics.sortino - fullM.sortino) < tol &&
+  Math.abs(full.metrics.maxDrawdown - fullM.maxDD) < tol;
+console.log(`  Coherencia motor↔cross-check: ${sameMetrics ? 'OK (mismas métricas)' : 'DIFERENTE — revisar'}`);
 console.log(`  Costes totales      : €${full.totalTransactionCosts.toFixed(2)} | ${full.transactionCostBps} bps declarados`);
-console.log(`  Cross-check propio  : CAGR ${pct(fullM.cagr)} | Sharpe ${fullM.sharpe.toFixed(3)} | MaxDD ${pct(fullM.maxDD, 1)}  (debe coincidir)`);
 console.log(`  Regímenes           : ${JSON.stringify(full.regimeDays)}`);
 console.log(`  Días con proxies    : ${full.daysWithProxies} | con datos reales: ${full.daysWithRealData}`);
 
@@ -207,8 +235,9 @@ console.log('\n── 1. FULL / IS / OOS — MÉTODO CANÓNICO (warm-up NO reini
 console.log(HDR);
 row('FULL', fullM);
 const iSplit = recs.findIndex((_, i) => (dates[i + CFG.lookbackDays] ?? '') >= splitDate);
-const canonIS = metrics(recs.slice(0, iSplit), 0);
-const canonOOS = metrics(recs.slice(iSplit), iSplit);
+const canonIS = metrics(recs.slice(0, iSplit), 0, CFG.initialCapital);
+const oosBase = recs[iSplit - 1]?.portfolioValue ?? CFG.initialCapital;
+const canonOOS = metrics(recs.slice(iSplit), iSplit, oosBase);
 row('IS  (canónico)', canonIS);
 row('OOS (canónico)', canonOOS);
 console.log(`  IS : ${canonIS.start} -> ${canonIS.end}    OOS: ${canonOOS.start} -> ${canonOOS.end}`);
@@ -216,8 +245,8 @@ console.log(`  IS : ${canonIS.start} -> ${canonIS.end}    OOS: ${canonOOS.start}
 console.log('\n── 2. MÉTODO LEGACY (re-run con datos recortados, lookback reiniciado) ──');
 const legIS = runBacktest(sliceInput(0, splitIdx));
 const legOOS = runBacktest(sliceInput(splitIdx, minLen));
-const legISm = metrics(legIS.dailyRecords, 0);
-const legOOSm = metrics(legOOS.dailyRecords, 0);
+const legISm = metrics(legIS.dailyRecords, 0, CFG.initialCapital);
+const legOOSm = metrics(legOOS.dailyRecords, 0, CFG.initialCapital);
 console.log(HDR);
 row('IS  (legacy)', legISm);
 row('OOS (legacy)', legOOSm);
@@ -229,12 +258,12 @@ console.log(`  Hueco NO MEDIDO      : ${recs.length - legacyTraded} días`);
 console.log('\n── 3. TEST 0b — LOS 252 DÍAS QUE IS Y OOS NO CUBREN ──');
 console.log(`  Ventana muerta = primeros ${CFG.lookbackDays} días del tramo OOS (el legacy los usa como warm-up, sin operar)`);
 const deadRecs = recs.slice(iSplit, iSplit + CFG.lookbackDays);
-const deadM = metrics(deadRecs, iSplit);
+const deadM = metrics(deadRecs, iSplit, oosBase);
 row('OOS[0:252) muerta', deadM);
 console.log(`  ${deadM.start} -> ${deadM.end}`);
 console.log(`  Contribución de esa ventana al CAGR FULL: ${pct(deadM.cagr)} (anualizada de su propio tramo)`);
 console.log(`  CAGR FULL                                        : ${pct(fullM.cagr)}`);
-const wealth = (m: Metrics) => Math.pow(1 + m.cagr, m.n / CFG.DAYS_PER_YEAR);
+const wealth = (m: Metrics) => Math.pow(1 + m.cagr, m.n / DP_YEAR);
 console.log(`  Wealth IS                        : ${wealth(canonIS).toFixed(4)}x`);
 console.log(`  Wealth OOS                       : ${wealth(canonOOS).toFixed(4)}x`);
 console.log(`  Wealth concatenado IS×OOS        : ${(wealth(canonIS) * wealth(canonOOS)).toFixed(4)}x`);
@@ -245,7 +274,7 @@ console.log('\n── 4. TEST 0d — DEPENDENCIA DE LA FECHA DE INICIO (3 offset
 console.log(HDR);
 for (const off of [0, 30, 60]) {
   const r = runBacktest(sliceInput(off, minLen));
-  row(`FULL offset ${off}`, metrics(r.dailyRecords, 0));
+  row(`FULL offset ${off}`, metrics(r.dailyRecords, 0, CFG.initialCapital));
 }
 console.log(`  Look-ahead: el motor aplica las nuevas alloc el día SIGUIENTE del rebalanceo`);
 console.log(`  (FIX-BT-1, backtestEngine.ts:~668-672). No se observa look-ahead en el código.`);
@@ -267,5 +296,5 @@ console.log(`  Racha máx con cash > 0       : ${maxRunAny} días`);
 console.log(`  Días con cash 0              : ${cashArr.filter(c => c <= 1e-6).length}`);
 
 console.log('\n' + '='.repeat(112));
-console.log('  Fin runner canónico · config congelada · read-only');
+console.log(`  Fin runner canónico · config congelada · observaciones/año ${DP_YEAR.toFixed(2)} · read-only`);
 console.log('='.repeat(112));

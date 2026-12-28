@@ -121,3 +121,23 @@ export function periodReturnByDate(
   if (!isFinite(end) || end <= 0) return null;
   return end / start - 1;
 }
+
+// ── FIX-ANNUALIZATION-SINGLE-SOURCE (dic-2026) ───────────────────────────
+// Observaciones por año derivadas de las fechas reales de la serie.
+// Antes cada consumidor elegía un divisor fijo (252 o 365) para la misma
+// corrida: el dataset canónico tiene ~362 filas/año (relleno de fines de
+// semana) y el largo ~251. Un divisor fijo anualiza mal al menos una serie.
+// Única fuente para CAGR, volatilidad, Sharpe y tipo diario de la caja.
+export function observationsPerYear(dates: string[], fallbackPerYear = 252): number {
+  if (!dates || dates.length < 3) return fallbackPerYear;
+  const times: number[] = [];
+  for (const d of dates) {
+    const t = Date.parse(d);
+    if (!isFinite(t)) break;
+    times.push(t);
+  }
+  if (times.length < 3) return fallbackPerYear;
+  const spanDays = (times[times.length - 1] - times[0]) / 86_400_000;
+  if (spanDays <= 0) return fallbackPerYear;
+  return (times.length - 1) / (spanDays / 365.25);
+}

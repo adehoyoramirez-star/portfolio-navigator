@@ -12,7 +12,7 @@
 //   - Efectivo implícito (la suma de pesos puede ser < 1)
 // ===============================================
 
-import { ASSETS, RISK_FREE_RATE_DAILY, RISK_FREE_RATE_ANNUAL, TRADING_DAYS_PER_YEAR } from "../../lib/constants";
+import { ASSETS, RISK_FREE_RATE_ANNUAL, TRADING_DAYS_PER_YEAR } from "../../lib/constants";
 import { computeTailRiskOverlay } from "../risk/tailRisk";
 import { dailyReturns, tradingDayReturns, mean, variance } from "../../lib/stats";
 import { getProxyUS, getEarningsYield, getBenchmarkWeight } from "../../lib/assetRegistry";
@@ -172,6 +172,8 @@ export interface DailyRecord {
   regime: BacktestRegime;
   rolling252Sharpe: number | null;
   cash: number; // fracción no invertida (1 - suma de pesos)
+  /** Retorno puro del día usado por el motor (sin el coste inicial del día 0). */
+  dailyReturn?: number;
 }
 
 export interface BacktestMetrics {
@@ -1111,7 +1113,8 @@ export function runBacktest(input: BacktestInput): BacktestOutput {
     }
 
     if (portfolioValue > peakValue) peakValue = portfolioValue;
-    const dd = (portfolioValue - peakValue) / peakValue;
+    // Contrato único de drawdown (FIX-DD-SINGLE-SOURCE): mismo cálculo que live.
+    const dd = computeUnifiedDrawdown({ currentTotal: portfolioValue, hwm: peakValue });
 
     strategyDailyReturns.push(portfolioReturn);
     benchmarkDailyReturns.push(benchmarkReturn);
@@ -1169,7 +1172,7 @@ export function runBacktest(input: BacktestInput): BacktestOutput {
         });
         const recentReturns = strategyDailyReturns.slice(-63);
         const recentMean = mean(recentReturns);
-        const realizedVol = Math.sqrt(variance(recentReturns.map(r => r - recentMean)) * TRADING_DAYS_PER_YEAR);
+        const realizedVol = Math.sqrt(variance(recentReturns.map(r => r - recentMean)) * periodsPerYear);
         const stopOverlay = computeTailRiskOverlay({
           drawdown: stopDd,
           vix: stopVix,
@@ -1236,17 +1239,25 @@ export function runBacktest(input: BacktestInput): BacktestOutput {
     let rolling252Sharpe: number | null = null;
     if (strategyDailyReturns.length >= 252) {
       const window = strategyDailyReturns.slice(-252);
-      rolling252Sharpe = computeRollingSharpe(window);
+      rolling252Sharpe = computeRollingSharpe(window, periodsPerYear);
     }
+
+    // ── FIX-DD-RECORD-CONTRACT (dic-2026): el registro diario guarda el drawdown
+    // contra el pico observado DESPUÉS del stop diario de tail risk (que puede
+    // reducir el patrimonio con costes). Antes guardaba el dd previo al coste y
+    // no coincidía con computeUnifiedDrawdown(record.portfolioValue, pico).
+    if (portfolioValue > peakValue) peakValue = portfolioValue;
+    const ddRecorded = computeUnifiedDrawdown({ currentTotal: portfolioValue, hwm: peakValue });
 
     dailyRecords.push({
       day: dayIndex,
       portfolioValue,
-      drawdown: dd,
+      drawdown: ddRecorded,
       allocations: { ...currentAllocations },
       regime: currentRegime,
       rolling252Sharpe,
       cash: currentCash,
+      dailyReturn: portfolioReturn,
     });
   }
 
@@ -1311,14 +1322,15 @@ export function runBacktest(input: BacktestInput): BacktestOutput {
 }
 
 // ── Funciones métricas (sin cambios) ────────────────────────────────────
-function computeRollingSharpe(window: number[]): number {
+function computeRollingSharpe(window: number[], daysPerYear: number = TRADING_DAYS_PER_YEAR): number {
   if (window.length < 21) return 0;
-  // FIX-AUDIT-R3 R3-03: rfDaily centralizado desde src/lib/constants (R2 users may forget to update here)
-  const rfDaily = RISK_FREE_RATE_DAILY;
+  const dpy = daysPerYear > 0 ? daysPerYear : TRADING_DAYS_PER_YEAR;
+  // FIX-ANNUALIZATION-SINGLE-SOURCE: tipo diario y anualización con la misma densidad.
+  const rfDaily = RISK_FREE_RATE_ANNUAL / dpy;
   const excess = window.map(r => r - rfDaily);
   const m = mean(excess);
   const s = Math.sqrt(variance(excess.map(r => r - m)));
-  const sharpe = s > 0 ? (m / s) * Math.sqrt(TRADING_DAYS_PER_YEAR) : 0;
+  const sharpe = s > 0 ? (m / s) * Math.sqrt(dpy) : 0;
   return isFinite(sharpe) ? sharpe : 0;
 }
 
@@ -1333,7 +1345,10 @@ export function computeMetrics(dailyRets: number[], initialCapital: number, fina
   const cagr = years > 0 ? ((1 + totalReturn) > 0 ? Math.pow(1 + totalReturn, 1 / years) - 1 : -1) : 0;
   const dailyMean = mean(clean);
   const vol = Math.sqrt(variance(clean.map(r => r - dailyMean)) * TRADING_DAYS_PER_YEAR);
-  const rfDaily = RISK_FREE_RATE_DAILY;
+  // FIX-ANNUALIZATION-SINGLE-SOURCE: el tipo diario se deriva de la misma
+  // densidad que anualiza (rf anual / observaciones por año). Antes se usaba
+  // rf/252 fijo aunque la serie tuviera 365 filas/año.
+  const rfDaily = RISK_FREE_RATE_ANNUAL / TRADING_DAYS_PER_YEAR;
   const excess = clean.map(r => r - rfDaily);
   const excessMean = mean(excess);
   const excessStd = Math.sqrt(variance(excess.map(r => r - excessMean)) * TRADING_DAYS_PER_YEAR);
@@ -1404,8 +1419,8 @@ function computeRegimeMetrics(dailyRets: number[], daysPerYear: number = TRADING
   const cagr = years > 0 ? ((1 + totalRet) > 0 ? Math.pow(1 + totalRet, 1 / years) - 1 : -1) : 0;
   const dailyMean = mean(clean);
   const vol = Math.sqrt(variance(clean.map(r => r - dailyMean)) * TRADING_DAYS_PER_YEAR);
-  // FIX-AUDIT-R3 R3-03: rfDaily centralizado desde src/lib/constants (R2 users may forget to update here)
-  const rfDaily = RISK_FREE_RATE_DAILY;
+  // FIX-ANNUALIZATION-SINGLE-SOURCE: mismo tipo diario coherente con la densidad.
+  const rfDaily = RISK_FREE_RATE_ANNUAL / TRADING_DAYS_PER_YEAR;
   const excess = clean.map(r => r - rfDaily);
   const exMean = mean(excess);
   const exStd = Math.sqrt(variance(excess.map(r => r - exMean)) * TRADING_DAYS_PER_YEAR);
