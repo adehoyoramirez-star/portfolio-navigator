@@ -1,0 +1,80 @@
+{
+  "label": "canonical runner — legacy v5.5.0 · Ledoit-Wolf estático · 21d · €10k · costes por activo",
+  "generatedAt": "2026-12-28T11:22:14.336Z",
+  "gitCommit": "0bb6e8b91dc0d37ae3594b6d1d8a0ff2a71d173e",
+  "gitBranch": "main",
+  "workingTreeDirty": false,
+  "untrackedAjenos": [
+    "scripts/audit-export-snippet.js",
+    "scripts/audit-hwm-peak.ts",
+    "scripts/audit-nav-trace.js",
+    "scripts/fetch-audit-prices.ts",
+    "src/test/fase1.dcaRebalance.test.ts",
+    "src/test/fase1.engine.test.ts",
+    "src/test/fase1.riskMonitor.test.ts",
+    "src/test/fase2.realState.test.ts",
+    "src/test/fixtures/"
+  ],
+  "note": "workingTreeDirty solo mira archivos versionados; untrackedAjenos lista ficheros no trackeados presentes al generar (ajenos a este baseline).",
+  "engineVersion": "v5.5.0",
+  "engineConfigVersion": "3.10.0",
+  "dataset": {
+    "file": "historical_data_daily_augmented.csv",
+    "sha256": "8bebbd9ceba86d6ce7938a9da4b3517799660b9d144100c6ed5f0290af2a99c0",
+    "rows": 1584,
+    "firstDate": "2022-04-22",
+    "lastDate": "2026-09-04"
+  },
+  "config": {
+    "command": "npx tsx scripts/validation/canonical.ts",
+    "lookbackDays": 252,
+    "rebalanceDays": 21,
+    "initialCapital": 10000,
+    "transactionCostBps": 15,
+    "periodsPerYear": 361.7171,
+    "periodsPerYearSource": "observationsPerYear(dates) — derivada de las fechas",
+    "splitDate": "2023-10-28",
+    "useDynamicCovariance": false,
+    "benchmark": "equal-weight con rebalanceo y costes 15 bps"
+  },
+  "metrics": {
+    "FULL": {
+      "n": 1331,
+      "cagr": 0.2343991863035344,
+      "sharpe": 1.3609252248041916,
+      "sortino": 1.4759735911723781,
+      "maxDrawdown": -0.1663743085224972,
+      "volatility": 0.14153230459888666,
+      "totalReturn": 1.1703344271696428,
+      "finalValue": 21703.344271696427
+    },
+    "IS": {
+      "n": 302,
+      "cagr": 0.20472269978853808,
+      "sharpe": 1.6932131404206754,
+      "sortino": 1.869053804025212,
+      "maxDrawdown": -0.05315932915424452,
+      "volatility": 0.10024863706182993,
+      "totalReturn": 0.16824296399193162,
+      "finalValue": 11682.429639919317
+    },
+    "OOS": {
+      "n": 1029,
+      "cagr": 0.2432468661102276,
+      "sharpe": 1.3151014354606545,
+      "sortino": 1.425532355823352,
+      "maxDrawdown": -0.1663743085224974,
+      "volatility": 0.1515683299311598,
+      "totalReturn": 0.8577765876316734,
+      "finalValue": 21703.344271696427
+    }
+  },
+  "regimeDays": {
+    "EXPANSION": 1321,
+    "CONTRACTION": 10,
+    "CRISIS": 0
+  },
+  "rebalanceCount": 64,
+  "totalTransactionCosts": 656.1420141489286,
+  "returnsSignature": "021ef637143d64b9"
+}

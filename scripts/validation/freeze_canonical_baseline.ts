@@ -87,9 +87,15 @@ const baseline = {
   generatedAt: new Date().toISOString(),
   gitCommit: git('git rev-parse HEAD'),
   gitBranch: git('git rev-parse --abbrev-ref HEAD'),
-  // El propio archivo de salida no cuenta como árbol sucio (se genera antes de commitearlo).
-  workingTreeDirty: (git('git status --porcelain') ?? '')
-    .split('\n').filter(l => l.trim().length > 0 && !l.includes('scripts/validation/canonical_baseline.json')).length > 0,
+  // Árbol sucio = cambios en archivos YA versionados (excluye el propio JSON de salida
+  // y archivos untracked ajenos, que se listan aparte para auditoría).
+  workingTreeDirty: (git('git status --porcelain --untracked-files=no') ?? '')
+    .split('\n').filter(l => l.trim().length > 0).length > 0,
+  untrackedAjenos: (git('git status --porcelain') ?? '')
+    .split('\n')
+    .filter(l => l.startsWith('?? ') && !l.includes('scripts/validation/canonical_baseline.json'))
+    .map(l => l.slice(3).trim()),
+  note: 'workingTreeDirty solo mira archivos versionados; untrackedAjenos lista ficheros no trackeados presentes al generar (ajenos a este baseline).',
   engineVersion: ENGINE_VERSION,
   engineConfigVersion: ENGINE_CONFIG_VERSION,
   dataset: {
