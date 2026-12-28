@@ -1038,25 +1038,30 @@ export async function fetchRealMarketData(): Promise<{ marketData: MarketData; f
 
   // FIX-AUDIT-R9 4: circuit breaker + data freshness validation.
   // Warns if Yahoo data >24h old. Blocks DCA if >72h (stale prices = bad allocations).
+  // Los fondos con NAV diferido publican con retraso (T+1/T+2, sin fines de semana
+  // ni festivos): su antigüedad NO indica caída de la conexión con Yahoo, así que
+  // se avisa pero no se activa el circuit breaker por ellos.
+  const DELAYED_NAV_TICKERS = new Set<string>(["0P00000WLG.F"]);
   const now = Date.now();
   const maxWarnMs = 24 * 60 * 60 * 1000;
   const maxBlockMs = 72 * 60 * 60 * 1000;
   const staleTickers: string[] = [];
-  let staleDataBlock = false;
+  const blockedTickers: string[] = [];
   for (const ticker of ASSETS) {
     const timestamps = yfData[ticker]?.timestamps ?? [];
     if (timestamps.length > 0) {
       const newestTs = timestamps[timestamps.length - 1] * 1000;
-      if (now - newestTs > maxBlockMs) {
+      if (now - newestTs > maxWarnMs) {
         staleTickers.push(ticker);
-        staleDataBlock = true;
-      } else if (now - newestTs > maxWarnMs) {
-        staleTickers.push(ticker);
+        if (now - newestTs > maxBlockMs && !DELAYED_NAV_TICKERS.has(ticker)) {
+          blockedTickers.push(ticker);
+        }
       }
     }
   }
+  const staleDataBlock = blockedTickers.length > 0;
   if (staleDataBlock) {
-    console.error(`[Olympus] 🔴 DCA BLOCKED: ${staleTickers.join(', ')} — last update >72h ago. Fix Yahoo connection to resume trading.`);
+    console.error(`[Olympus] 🔴 DCA BLOCKED: ${blockedTickers.join(', ')} — last update >72h ago. Fix Yahoo connection to resume trading.`);
   } else if (staleTickers.length > 0) {
     console.warn(`[Olympus] ⚠️ STALE DATA: ${staleTickers.join(', ')} — last update >24h ago. Allocations may be based on outdated prices.`);
   }
